@@ -837,5 +837,137 @@ class TestReviewFixes(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(mem_stats["by_category"].get("decision"), 1)
 
 
+    def test_llm_pkm_model_isolation_null_usage_alias_and_env_base_url(self) -> None:
+        from unittest.mock import patch
+        import io
+        from pkm_agent.llm.client import (
+            OpenAICompatLLMClient,
+            _CUSTOM_PROVIDER_FACTORIES,
+            create_llm_client,
+            fetch_provider_models,
+            register_llm_provider,
+        )
+
+        # 1. PKM_MODEL must NOT leak when provider is explicitly specified
+        with patch.dict(os.environ, {"PKM_MODEL": "deepseek-custom", "GEMINI_API_KEY": "gk", "DEEPSEEK_API_KEY": "dk"}):
+            g_client = OpenAICompatLLMClient(provider="gemini")
+            self.assertEqual(g_client.model, "gemini-2.5-flash")
+            auto_client = OpenAICompatLLMClient(provider="auto")
+            self.assertEqual(auto_client.model, "deepseek-custom")
+
+        # 2. Explicit nulls in usage must not raise TypeError
+        raw = json.dumps({
+            "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+            "usage": {"prompt_tokens": None, "completion_tokens": None, "prompt_tokens_details": {"cached_tokens": None}},
+        })
+        parsed = OpenAICompatLLMClient.parse_raw_response(raw)
+        self.assertEqual(parsed.prompt_tokens, 0)
+        self.assertEqual(parsed.completion_tokens, 0)
+        self.assertEqual(parsed.cache_hit_tokens, 0)
+
+        # 3. fetch_provider_models honors env_base_url
+        seen_urls: list[str] = []
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=10.0):
+            seen_urls.append(req.full_url)
+            return _FakeResp(json.dumps({"data": [{"id": "m1"}]}).encode("utf-8"))
+
+        with patch.dict(os.environ, {"OPENCODE_BASE_URL": "https://proxy.example/v1"}), patch(
+            "urllib.request.urlopen", side_effect=_fake_urlopen
+        ):
+            models = fetch_provider_models("opencode-go", api_key="ok")
+        self.assertEqual(models, ["m1"])
+        self.assertEqual(seen_urls, ["https://proxy.example/v1/models"])
+
+        # 4. create_llm_client normalizes alias before _CUSTOM_PROVIDER_FACTORIES lookup
+        sentinel = object()
+        register_llm_provider("opencode-go", lambda **kwargs: sentinel)
+        try:
+            self.assertIs(create_llm_client("opencode"), sentinel)
+        finally:
+            _CUSTOM_PROVIDER_FACTORIES.pop("opencode-go", None)
+
+    def test_llm_sync_post_retries_transient_http_errors(self) -> None:
+        from unittest.mock import patch
+        import io
+        import urllib.error
+        from pkm_agent.llm.client import OpenAICompatLLMClient
+
+        client = OpenAICompatLLMClient(provider="deepseek", api_key="sk-test")
+        calls = 0
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def _flaky_urlopen(req, timeout=120.0):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 503, "Service Unavailable", hdrs={}, fp=io.BytesIO(b"busy")
+                )
+            return _FakeResp(b'{"choices":[{"message":{"content":"ok"}}]}')
+
+        with patch("urllib.request.urlopen", side_effect=_flaky_urlopen), patch("time.sleep"):
+            body = client._sync_post({"model": "deepseek-flash", "messages": []})
+        self.assertEqual(calls, 2)
+        self.assertIn('"ok"', body)
+
+    def test_feishu_http_retry_token_refresh_and_create_doc_context(self) -> None:
+        from unittest.mock import patch
+        import io
+        from pkm_agent.mcp_server.feishu_server import FeishuAPIClient
+
+        client = FeishuAPIClient(app_id="cli_test", app_secret="sec_test", min_interval_sec=0.0)
+        client._tenant_token = "old_tok"
+        client._tenant_expire_at = 9999999999.0
+        seen: list[tuple[str, str]] = []
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        responses = [
+            {"code": 99991400, "msg": "rate limit"},
+            {"code": 99991663, "msg": "token expired"},
+            {"code": 0, "tenant_access_token": "new_tok", "expire": 7200},
+            {"code": 0, "data": {"ok": True}},
+        ]
+
+        def _fake_urlopen(req, timeout=30.0):
+            seen.append((req.full_url, req.headers.get("Authorization", "")))
+            payload = responses.pop(0)
+            return _FakeResp(json.dumps(payload).encode("utf-8"))
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen), patch("time.sleep"):
+            res = client._http_json("GET", "/wiki/v2/spaces", token="old_tok")
+        self.assertTrue(res["data"]["ok"])
+        self.assertEqual(client._tenant_token, "new_tok")
+        self.assertEqual(seen[-1][1], "Bearer new_tok")
+
+        # create_doc includes document_id and url when appending blocks fails
+        def _fail_append(doc_id, blocks, access_token):
+            raise RuntimeError("append boom")
+
+        with patch.object(client, "get_access_token", return_value="tok"), patch.object(
+            client, "_http_json", return_value={"code": 0, "data": {"document": {"document_id": "doc_123"}}}
+        ), patch.object(client, "_append_blocks_in_chunks", side_effect=_fail_append):
+            with self.assertRaises(RuntimeError) as ctx:
+                client.create_doc("标题", "内容")
+        self.assertIn("doc_123", str(ctx.exception))
+        self.assertIn("/docx/doc_123", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

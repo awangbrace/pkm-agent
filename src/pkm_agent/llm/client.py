@@ -15,6 +15,7 @@ import asyncio
 from dataclasses import dataclass
 import json
 import os
+import time
 from typing import Any, Callable, Protocol
 import urllib.error
 import urllib.request
@@ -24,6 +25,7 @@ from pkm_agent.models import LLMResponse, ToolCall, ToolSpec
 
 
 CLIENT_USER_AGENT = f"pkm-agent/{__version__}"
+_RETRYABLE_HTTP_STATUS = {429, 502, 503, 504}
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +165,8 @@ class OpenAICompatLLMClient:
 
         env_url = os.environ.get(preset.env_base_url, "") if preset.env_base_url else ""
         self.base_url = (base_url or env_url or preset.default_base_url).rstrip("/")
-        self.model = (model or os.environ.get("PKM_MODEL") or preset.default_model).strip()
+        env_model = os.environ.get("PKM_MODEL", "") if (provider or "auto").strip().lower() == "auto" else ""
+        self.model = (model or env_model or preset.default_model).strip()
 
         if preset.require_api_key and not self.api_key:
             raise ValueError(f"{preset.env_api_key} is required for provider='{resolved}' (or use --demo).")
@@ -251,33 +254,50 @@ class OpenAICompatLLMClient:
                 args = {"_raw_arguments": str(raw_args)}
             parsed_calls.append(ToolCall(id=str(tc.get("id") or ""), name=str(fn.get("name") or ""), arguments=args))
 
-        cache_hits = int(
-            usage.get("prompt_cache_hit_tokens")
-            or (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-        )
+        details = usage.get("prompt_tokens_details") or {}
+        cache_hits = int(usage.get("prompt_cache_hit_tokens") or details.get("cached_tokens") or 0)
 
         return LLMResponse(
             content=choice.get("content") or "",
             tool_calls=parsed_calls,
             reasoning_content=choice.get("reasoning_content"),
-            prompt_tokens=int(usage.get("prompt_tokens", 0)),
-            completion_tokens=int(usage.get("completion_tokens", 0)),
+            prompt_tokens=int(usage.get("prompt_tokens") or 0),
+            completion_tokens=int(usage.get("completion_tokens") or 0),
             cache_hit_tokens=cache_hits,
         )
 
-    def _sync_post(self, payload: dict[str, Any], session_id: str = "") -> str:
-        req = urllib.request.Request(
-            url=f"{self.base_url}/chat/completions",
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=self.build_headers(session_id=session_id),
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return resp.read().decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"LLM HTTP {exc.code} ({self.provider}/{self.model}): {detail}") from exc
+    def _sync_post(self, payload: dict[str, Any], session_id: str = "", max_retries: int = 2) -> str:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = self.build_headers(session_id=session_id)
+        for attempt in range(max_retries + 1):
+            req = urllib.request.Request(
+                url=f"{self.base_url}/chat/completions",
+                data=body,
+                headers=headers,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    return resp.read().decode("utf-8")
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")
+                if exc.code in _RETRYABLE_HTTP_STATUS and attempt < max_retries:
+                    retry_after = 0.0
+                    try:
+                        hdr_val = exc.headers.get("Retry-After") if exc.headers else None
+                        if hdr_val:
+                            retry_after = min(10.0, max(0.0, float(hdr_val)))
+                    except (TypeError, ValueError):
+                        retry_after = 0.0
+                    time.sleep(retry_after or (0.5 * (2**attempt)))
+                    continue
+                raise RuntimeError(f"LLM HTTP {exc.code} ({self.provider}/{self.model}): {detail}") from exc
+            except (urllib.error.URLError, TimeoutError, OSError):
+                if attempt < max_retries:
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise
+        raise RuntimeError(f"LLM request exhausted retries ({self.provider}/{self.model})")
 
     async def chat(
         self,
@@ -299,7 +319,8 @@ def fetch_provider_models(
     """Fetch live available model IDs from `<base_url>/models` (works for OpenCode Go, DeepSeek, Gemini, Custom)."""
     resolved = normalize_provider_name(provider)
     preset = PROVIDER_PRESETS.get(resolved, PROVIDER_PRESETS["custom"])
-    url = f"{(base_url or preset.default_base_url).rstrip('/')}/models"
+    env_url = os.environ.get(preset.env_base_url, "") if preset.env_base_url else ""
+    url = f"{(base_url or env_url or preset.default_base_url).rstrip('/')}/models"
     headers = {"User-Agent": CLIENT_USER_AGENT}
     effective_key = (api_key or os.environ.get(preset.env_api_key, "")).strip()
     if effective_key:
@@ -396,8 +417,9 @@ def create_llm_client(
     raw = (provider or "demo").strip().lower()
     if raw == "demo":
         return DemoMockLLMClient()
-    if raw in _CUSTOM_PROVIDER_FACTORIES:
-        return _CUSTOM_PROVIDER_FACTORIES[raw](
+    normalized = normalize_provider_name(raw)
+    if normalized in _CUSTOM_PROVIDER_FACTORIES:
+        return _CUSTOM_PROVIDER_FACTORIES[normalized](
             provider=raw,
             api_key=api_key,
             base_url=base_url,

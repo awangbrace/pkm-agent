@@ -355,23 +355,51 @@ class FeishuAPIClient:
         path: str,
         body: dict[str, Any] | None = None,
         token: str | None = None,
+        max_retries: int = 2,
     ) -> dict[str, Any]:
-        self._throttle()
-        headers = {"Content-Type": "application/json; charset=utf-8"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
         data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(url=f"{self.base_url}{path}", data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                parsed = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Feishu HTTP {exc.code}: {detail}") from exc
+        active_token = token
+        refreshed_once = False
+        for attempt in range(max_retries + 1):
+            self._throttle()
+            headers = {"Content-Type": "application/json; charset=utf-8"}
+            if active_token:
+                headers["Authorization"] = f"Bearer {active_token}"
+            req = urllib.request.Request(url=f"{self.base_url}{path}", data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    parsed = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")
+                if exc.code in {429, 502, 503, 504} and attempt < max_retries:
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise RuntimeError(f"Feishu HTTP {exc.code}: {detail}") from exc
 
-        if parsed.get("code", 0) != 0:
-            raise RuntimeError(f"Feishu API error {parsed.get('code')}: {parsed.get('msg')}")
-        return parsed
+            code = int(parsed.get("code") or 0)
+            if code == 0:
+                return parsed
+            # Rate limit retry
+            if code == 99991400 and attempt < max_retries:
+                time.sleep(0.5 * (2**attempt))
+                continue
+            # Tenant access token expired/invalid: single forced refresh retry
+            if (
+                code in {99991661, 99991663, 99991668}
+                and not refreshed_once
+                and not self.user_access_token
+                and active_token
+                and active_token == self._tenant_token
+                and self.app_id
+                and self.app_secret
+            ):
+                refreshed_once = True
+                self._tenant_token = ""
+                self._tenant_expire_at = 0.0
+                active_token = self.get_access_token()
+                continue
+            raise RuntimeError(f"Feishu API error {code}: {parsed.get('msg')}")
+        raise RuntimeError(f"Feishu request exhausted retries: {method} {path}")
 
     def get_access_token(self) -> str:
         if self.user_access_token:
@@ -652,15 +680,21 @@ class FeishuAPIClient:
         doc = (created.get("data") or {}).get("document") or {}
         doc_id = str(doc["document_id"])
 
+        doc_url = f"{self.web_base_url}/docx/{doc_id}"
         blocks = markdown_to_feishu_blocks(markdown_content)
-        self._append_blocks_in_chunks(doc_id, blocks, access_token)
+        try:
+            self._append_blocks_in_chunks(doc_id, blocks, access_token)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Document created (document_id={doc_id}, url={doc_url}) but appending blocks failed: {exc}"
+            ) from exc
 
         return {
             "status": "created",
             "document_id": doc_id,
             "title": title,
             "blocks_written": len(blocks),
-            "url": f"{self.web_base_url}/docx/{doc_id}",
+            "url": doc_url,
         }
 
     def append_doc(self, doc_url_or_token: str, markdown_content: str) -> dict[str, Any]:

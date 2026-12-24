@@ -397,11 +397,11 @@ class FeishuBotBridge:
             return
 
         client = self._build_client()
-        raw_bytes = file_path.read_bytes()
-        if len(raw_bytes) > MAX_FEISHU_FILE_BYTES:
-            raise ValueError(f"导出文件 {file_path.name} 超过 25 MB，请到 Web 端下载。")
 
         def _upload_and_send_sync() -> None:
+            raw_bytes = file_path.read_bytes()
+            if len(raw_bytes) > MAX_FEISHU_FILE_BYTES:
+                raise ValueError(f"导出文件 {file_path.name} 超过 25 MB，请到 Web 端下载。")
             token = client.get_access_token()
             body, ctype = _encode_multipart(
                 fields={
@@ -652,7 +652,7 @@ class FeishuLongConnectionRunner:
         def _mark_connected() -> None:
             if gen == self._generation and self.status == "starting":
                 self.status = "connected"
-                self.detail = f"长连接运行中 (app_id={app_id[:8]}...)"
+                self.detail = f"长连接已启动，等待首条事件确认 (app_id={app_id[:8]}...)"
 
         def _on_p2_message(data: Any) -> None:
             if gen != self._generation:
