@@ -234,11 +234,14 @@ class TestKnowledgeAndMemory(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ms_rebuilt.stats()["total_memories"], 1)
 
     async def test_mcp_server_db_persistence_and_web_ui_memory_apis(self) -> None:
+        import shutil
+
         repo_root = Path(__file__).resolve().parents[1]
         src_dir = str(repo_root / "src")
-        vault_dir = repo_root / "sample_vault"
 
         with tempfile.TemporaryDirectory() as tmp:
+            vault_dir = Path(tmp) / "vault"
+            shutil.copytree(repo_root / "sample_vault", vault_dir)
             state = Path(tmp) / "state"
             db_file = state / "knowledge.db"
 
