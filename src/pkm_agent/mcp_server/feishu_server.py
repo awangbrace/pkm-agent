@@ -1,10 +1,10 @@
 """Standard MCP stdio JSON-RPC 2.0 server for Feishu/Lark Cloud Docs & Organization (docx/v1, wiki/v2, drive/v1).
 
 Zero third-party dependencies (pure Python stdlib urllib).
-Exposes 7 tools (archive-only; intentionally omits DELETE for safety):
-- Read-only: feishu_read_doc, feishu_scan_tree
+Exposes 11 tools (archive-only; intentionally omits DELETE for safety):
+- Read-only: feishu_read_doc, feishu_scan_tree, feishu_list_spaces, feishu_search_docs
 - Local sync: feishu_sync_to_vault
-- Cloud write (HITL gated): feishu_create_doc, feishu_create_folder, feishu_move_item, feishu_rollback_moves
+- Cloud write (HITL gated): feishu_create_doc, feishu_append_doc, feishu_rename_item, feishu_create_folder, feishu_move_item, feishu_rollback_moves
 """
 
 from __future__ import annotations
@@ -23,8 +23,10 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from pkm_agent import __version__
 
-SERVER_INFO = {"name": "feishu-docs-server", "version": "0.6.0"}
+
+SERVER_INFO = {"name": "feishu-docs-server", "version": __version__}
 PROTOCOL_VERSION = "2024-11-05"
 
 FEISHU_URL_RE = re.compile(r"/(docx|wiki|docs)/([A-Za-z0-9]+)")
@@ -320,12 +322,21 @@ class FeishuAPIClient:
         user_access_token: str | None = None,
         base_url: str | None = None,
         min_interval_sec: float = 0.25,
+        timeout: float = 30.0,
     ) -> None:
         self.app_id = app_id or os.environ.get("FEISHU_APP_ID", "")
         self.app_secret = app_secret or os.environ.get("FEISHU_APP_SECRET", "")
         self.user_access_token = user_access_token or os.environ.get("FEISHU_USER_ACCESS_TOKEN", "")
         self.base_url = (base_url or os.environ.get("FEISHU_API_BASE", "https://open.feishu.cn/open-apis")).rstrip("/")
+        env_web_base = os.environ.get("FEISHU_WEB_BASE", "").strip()
+        if env_web_base:
+            self.web_base_url = env_web_base.rstrip("/")
+        elif "larksuite.com" in self.base_url.lower():
+            self.web_base_url = "https://www.larksuite.com"
+        else:
+            self.web_base_url = "https://feishu.cn"
         self.min_interval_sec = min_interval_sec
+        self.timeout = timeout
         self._last_req_ts: float = 0.0
         self._tenant_token: str = ""
         self._tenant_expire_at: float = 0.0
@@ -352,7 +363,7 @@ class FeishuAPIClient:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url=f"{self.base_url}{path}", data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=30.0) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 parsed = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
@@ -647,7 +658,7 @@ class FeishuAPIClient:
             "document_id": doc_id,
             "title": title,
             "blocks_written": len(blocks),
-            "url": f"https://feishu.cn/docx/{doc_id}",
+            "url": f"{self.web_base_url}/docx/{doc_id}",
         }
 
     def append_doc(self, doc_url_or_token: str, markdown_content: str) -> dict[str, Any]:
@@ -659,7 +670,7 @@ class FeishuAPIClient:
             "status": "appended",
             "document_id": doc_id,
             "blocks_written": len(blocks),
-            "url": f"https://feishu.cn/docx/{doc_id}",
+            "url": f"{self.web_base_url}/docx/{doc_id}",
         }
 
     def rename_wiki_node(self, space_id: str, node_token: str, title: str) -> dict[str, Any]:
@@ -747,9 +758,10 @@ def handle_tool_call(
             target = (out_dir / safe_name).resolve()
             if not target.is_relative_to(out_dir):
                 raise PermissionError(f"Filename escaped imports/feishu/: {raw_name}")
+            safe_title = json.dumps(str(data["title"]), ensure_ascii=False)
             md_body = (
                 f"---\n"
-                f"title: {data['title']}\n"
+                f"title: {safe_title}\n"
                 f"domain: feishu\n"
                 f"status: raw\n"
                 f"source_feishu_id: {data['document_id']}\n"
@@ -825,7 +837,7 @@ def handle_tool_call(
             space_id = str(args.get("space_id", "")).strip()
             target_space_id = str(args.get("target_space_id", "")).strip()
             item_type = str(args.get("item_type", "docx")).strip()
-            if not all([plan_id, mode, item_token, orig_parent, target_parent]):
+            if not all([plan_id, mode, item_token, target_parent]) or (mode == "drive" and not orig_parent):
                 return "Missing required move parameters.", True
 
             api_res = client.move_item(

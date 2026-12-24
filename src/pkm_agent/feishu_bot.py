@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import hmac
 import importlib
 import json
 from pathlib import Path
@@ -538,14 +539,14 @@ class FeishuBotBridge:
         expected_token = str(cfg.get("feishu_verification_token") or "").strip()
 
         if payload.get("type") == "url_verification":
-            if expected_token and payload.get("token") != expected_token:
+            if expected_token and not hmac.compare_digest(str(payload.get("token") or ""), expected_token):
                 return 403, {"error": "Invalid verification token"}
             return 200, {"challenge": payload.get("challenge", "")}
 
         header = payload.get("header") or {}
         if expected_token:
-            req_token = header.get("token") or payload.get("token") or ""
-            if req_token != expected_token:
+            req_token = str(header.get("token") or payload.get("token") or "")
+            if not hmac.compare_digest(req_token, expected_token):
                 return 403, {"error": "Invalid verification token"}
 
         if not cfg.get("feishu_bot_enabled", True):
@@ -602,6 +603,9 @@ class FeishuLongConnectionRunner:
         self._bridge = bridge
         self._main_loop = main_loop
         self._thread: threading.Thread | None = None
+        self._ws_client: Any = None
+        self._ws_loop: asyncio.AbstractEventLoop | None = None
+        self._generation: int = 0
         self._active_creds: tuple[str, str] | None = None
         self.status: str = "stopped"
         self.detail: str = ""
@@ -617,6 +621,9 @@ class FeishuLongConnectionRunner:
         if self._thread is not None and self._thread.is_alive() and self._active_creds == (app_id, app_secret):
             return self.status
 
+        if self._thread is not None and self._thread.is_alive():
+            self.stop()
+
         try:
             lark = importlib.import_module("lark_oapi")
         except ImportError:
@@ -624,7 +631,12 @@ class FeishuLongConnectionRunner:
             self.detail = "未安装 lark-oapi，请运行: pip install lark-oapi"
             return self.status
 
+        self._generation += 1
+        gen = self._generation
+
         def _on_p2_message(data: Any) -> None:
+            if gen != self._generation:
+                return
             parsed = extract_p2_message(data)
             if not parsed:
                 return
@@ -641,6 +653,8 @@ class FeishuLongConnectionRunner:
             asyncio.run_coroutine_threadsafe(coro, self._main_loop)
 
         def _on_p2_card_action(data: Any) -> Any:
+            if gen != self._generation:
+                return {"toast": {"type": "info", "content": "连接已切换，请重试"}}
             ev = getattr(data, "event", None)
             act = getattr(ev, "action", None)
             val = getattr(act, "value", None) or {}
@@ -669,18 +683,28 @@ class FeishuLongConnectionRunner:
         if log_level is not None:
             ws_kwargs["log_level"] = log_level
         ws_client = lark.ws.Client(app_id, app_secret, **ws_kwargs)
+        self._ws_client = ws_client
 
         def _run_ws() -> None:
             ws_loop = asyncio.new_event_loop()
             asyncio.set_event_loop(ws_loop)
-            self.status = "connected"
-            self.detail = f"长连接运行中 (app_id={app_id[:8]}...)"
+            if gen == self._generation:
+                self._ws_loop = ws_loop
+                self.status = "starting"
+                self.detail = f"正在建立飞书长连接 (app_id={app_id[:8]}...)"
             try:
-                ws_client.start()
+                if gen == self._generation:
+                    ws_client.start()
+                    if gen == self._generation:
+                        self.status = "stopped"
+                        self.detail = "飞书长连接已退出"
             except Exception as exc:
-                self.status = "error"
-                self.detail = f"{type(exc).__name__}: {exc}"
+                if gen == self._generation:
+                    self.status = "error"
+                    self.detail = f"{type(exc).__name__}: {exc}"
             finally:
+                if self._ws_loop is ws_loop:
+                    self._ws_loop = None
                 try:
                     ws_loop.close()
                 except Exception:
@@ -694,6 +718,25 @@ class FeishuLongConnectionRunner:
         return self.status
 
     def stop(self) -> None:
+        self._generation += 1
+        ws_client = self._ws_client
+        ws_loop = self._ws_loop
+        self._ws_client = None
+        self._ws_loop = None
         self._active_creds = None
         self.status = "stopped"
         self.detail = "飞书长连接未启用"
+        if ws_client is not None:
+            disconnect = getattr(ws_client, "disconnect", None) or getattr(ws_client, "stop", None)
+            if callable(disconnect):
+                try:
+                    res = disconnect()
+                    if asyncio.iscoroutine(res) and ws_loop is not None and ws_loop.is_running():
+                        asyncio.run_coroutine_threadsafe(res, ws_loop)
+                except Exception:
+                    pass
+        if ws_loop is not None and ws_loop.is_running():
+            try:
+                ws_loop.call_soon_threadsafe(ws_loop.stop)
+            except Exception:
+                pass

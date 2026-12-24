@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 from pkm_agent.models import ToolCall, ToolResult
@@ -34,7 +35,7 @@ class ContextManager:
         self._tmp_dir = tmp_dir or Path(".agent_state/tmp")
         self._session = session
         self._messages: list[dict[str, Any]] = [
-            dict(m) for m in (session.get_branch_messages() if session else [])
+            dict(m) for m in (session.get_active_context_messages() if session else [])
         ]
 
     def _record(self, msg: dict[str, Any]) -> str | None:
@@ -54,7 +55,7 @@ class ContextManager:
         if self._session is None:
             raise RuntimeError("ContextManager has no attached SessionTree.")
         self._session.fork(from_node_id)
-        self._messages = [dict(m) for m in self._session.get_branch_messages()]
+        self._messages = [dict(m) for m in self._session.get_active_context_messages()]
 
     def append_user(self, content: str, *, clear_prior_reasoning: bool = True) -> str | None:
         if clear_prior_reasoning:
@@ -88,8 +89,12 @@ class ContextManager:
         text = result.format_for_llm()
         limit = self._budget.max_tool_output_chars
         if len(text) > limit:
-            self._tmp_dir.mkdir(parents=True, exist_ok=True)
-            out_file = self._tmp_dir / f"{result.call_id}.txt"
+            tmp_root = self._tmp_dir.resolve()
+            tmp_root.mkdir(parents=True, exist_ok=True)
+            safe_id = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(result.call_id)).strip("._") or "tool_output"
+            out_file = (tmp_root / f"{safe_id}.txt").resolve()
+            if not out_file.is_relative_to(tmp_root):
+                raise PermissionError(f"Tool output path escaped tmp dir: {result.call_id}")
             out_file.write_text(text, encoding="utf-8")
             head = text[: limit // 2]
             tail = text[-(limit // 4) :]
@@ -153,6 +158,8 @@ class ContextManager:
 
         summary_msg = {"role": "user", "content": "\n".join(digest_lines)}
         self._messages = [summary_msg, *recent]
+        if self._session is not None:
+            self._session.record_compaction(summary_msg, len(recent))
         return True
 
     def build_messages(self) -> list[dict[str, Any]]:

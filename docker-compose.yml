@@ -4,8 +4,8 @@ services:
     container_name: pkm-agent-web
     restart: unless-stopped
     ports:
-      # 默认仅绑定本机；如需局域网访问，改为 "8765:8765" 并务必设置 PKM_WEB_AUTH_TOKEN
-      - "${PKM_BIND_HOST:-0.0.0.0}:8765:8765"
+      # 默认仅绑定本机；如需局域网访问，设置 PKM_BIND_HOST=0.0.0.0 并务必设置 PKM_WEB_AUTH_TOKEN
+      - "${PKM_BIND_HOST:-127.0.0.1}:8765:8765"
     environment:
       # 可选：局域网/内网部署时启用 Web 访问令牌
       PKM_WEB_AUTH_TOKEN: "${PKM_WEB_AUTH_TOKEN:-}"

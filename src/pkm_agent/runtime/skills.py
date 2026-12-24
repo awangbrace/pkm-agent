@@ -139,10 +139,13 @@ class PromptTemplateLoader:
 
 
 def default_repo_dir(subdir: str) -> Path | None:
-    """Locate bundled skills/ or prompts/ directory relative to package or CWD."""
+    """Locate bundled skills/ or prompts/ directory relative to CWD, repo root, or sys.prefix share dir."""
+    import sys
+
     candidates = [
         Path.cwd() / subdir,
         Path(__file__).resolve().parents[3] / subdir,
+        Path(sys.prefix) / "share" / "pkm-agent" / subdir,
     ]
     for p in candidates:
         if p.is_dir():

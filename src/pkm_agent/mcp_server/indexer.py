@@ -117,18 +117,24 @@ class VaultIndexer:
                 seen_abs.add(resolved)
                 virtual_map[rel_posix] = resolved
 
-        # Also index workspace drafts/ when running without vault_root
+        # Also index workspace drafts/ and uploads/ when running without vault_root
         if self.vault_root is None:
-            drafts_dir = self.workspace_root / "drafts"
-            if drafts_dir.is_dir():
-                for file_path in sorted(drafts_dir.rglob("*")):
-                    if not file_path.is_file() or file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-                        continue
-                    rel_posix = file_path.relative_to(self.workspace_root).as_posix()
-                    resolved = file_path.resolve()
-                    entries.append((rel_posix, resolved, "drafts"))
-                    seen_abs.add(resolved)
-                    virtual_map[rel_posix] = resolved
+            for sub_name in ("drafts", "uploads"):
+                sub_dir = self.workspace_root / sub_name
+                if sub_dir.is_dir():
+                    for file_path in sorted(sub_dir.rglob("*")):
+                        if not file_path.is_file() or file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                            continue
+                        rel = file_path.relative_to(self.workspace_root)
+                        if any(part.startswith(".") for part in rel.parts):
+                            continue
+                        resolved = file_path.resolve()
+                        if resolved in seen_abs:
+                            continue
+                        rel_posix = rel.as_posix()
+                        entries.append((rel_posix, resolved, sub_name))
+                        seen_abs.add(resolved)
+                        virtual_map[rel_posix] = resolved
 
         # Explicit file list (can be anywhere on disk)
         used_names: dict[str, int] = {}
@@ -149,22 +155,82 @@ class VaultIndexer:
         self._virtual_files = virtual_map
         return entries
 
-    def _scan_snapshot(self) -> dict[str, int]:
-        snapshot: dict[str, int] = {}
-        for rel_posix, abs_path, _ in self._collect_entries():
-            try:
-                snapshot[rel_posix] = abs_path.stat().st_mtime_ns
-            except OSError:
-                continue
-        return snapshot
+    @staticmethod
+    def _escape_like(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    def _index_entry(self, cur: sqlite3.Cursor, rel_path: str, abs_path: Path, default_domain: str) -> int | None:
+        try:
+            mtime_ns = abs_path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+        try:
+            parsed = parse_document(abs_path)
+        except Exception as exc:
+            parsed_title = abs_path.stem
+            parsed_body = f"[解析失败: {type(exc).__name__}: {exc}]"
+            parsed_meta: dict[str, Any] = {}
+            parsed_fmt = abs_path.suffix.lower().lstrip(".")
+        else:
+            parsed_title = parsed.title
+            parsed_body = parsed.body
+            parsed_meta = parsed.meta
+            parsed_fmt = parsed.fmt
+
+        tags = parsed_meta.get("tags", [])
+        if isinstance(tags, str):
+            tags = [tags]
+        tags_str = ", ".join(str(t) for t in tags)
+        domain = str(parsed_meta.get("domain", default_domain))
+        status = str(parsed_meta.get("status", "raw"))
+        first_non_empty = next((ln.strip() for ln in parsed_body.splitlines() if ln.strip()), "")
+        summary = str(parsed_meta.get("summary", first_non_empty[:120]))
+        updated = str(parsed_meta.get("updated", ""))
+
+        cur.execute("DELETE FROM notes_fts WHERE rel_path = ?", (rel_path,))
+        cur.execute(
+            "INSERT OR REPLACE INTO notes_meta VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (rel_path, parsed_title, domain, tags_str, status, summary, updated, parsed_fmt, parsed_body),
+        )
+        cur.execute(
+            "INSERT INTO notes_fts VALUES (?, ?, ?, ?, ?)",
+            (rel_path, parsed_title, tags_str, summary, parsed_body),
+        )
+        return mtime_ns
 
     def ensure_fresh(self) -> bool:
-        """Auto-rebuild index if any source file changed or new files appeared."""
-        current = self._scan_snapshot()
-        if current != self._file_snapshot:
-            self.rebuild()
-            return True
-        return False
+        """Incrementally update index for added, modified, or removed source files."""
+        entries = self._collect_entries()
+        current_by_rel: dict[str, tuple[Path, str, int]] = {}
+        for rel_path, abs_path, default_domain in entries:
+            try:
+                current_by_rel[rel_path] = (abs_path, default_domain, abs_path.stat().st_mtime_ns)
+            except OSError:
+                continue
+
+        removed = set(self._file_snapshot.keys()) - set(current_by_rel.keys())
+        changed = [
+            (rel_path, abs_path, default_domain)
+            for rel_path, (abs_path, default_domain, mtime_ns) in current_by_rel.items()
+            if self._file_snapshot.get(rel_path) != mtime_ns
+        ]
+        if not removed and not changed:
+            return False
+
+        cur = self.conn.cursor()
+        for rel_path in removed:
+            cur.execute("DELETE FROM notes_meta WHERE rel_path = ?", (rel_path,))
+            cur.execute("DELETE FROM notes_fts WHERE rel_path = ?", (rel_path,))
+            self._file_snapshot.pop(rel_path, None)
+
+        for rel_path, abs_path, default_domain in changed:
+            mtime_ns = self._index_entry(cur, rel_path, abs_path, default_domain)
+            if mtime_ns is not None:
+                self._file_snapshot[rel_path] = mtime_ns
+
+        self.conn.commit()
+        return True
 
     def rebuild(self) -> int:
         """Scan all configured sources and refresh SQLite tables."""
@@ -177,43 +243,10 @@ class VaultIndexer:
         count = 0
 
         for rel_path, abs_path, default_domain in entries:
-            try:
-                new_snapshot[rel_path] = abs_path.stat().st_mtime_ns
-            except OSError:
-                continue
-
-            try:
-                parsed = parse_document(abs_path)
-            except Exception as exc:
-                parsed_title = abs_path.stem
-                parsed_body = f"[解析失败: {type(exc).__name__}: {exc}]"
-                parsed_meta: dict[str, Any] = {}
-                parsed_fmt = abs_path.suffix.lower().lstrip(".")
-            else:
-                parsed_title = parsed.title
-                parsed_body = parsed.body
-                parsed_meta = parsed.meta
-                parsed_fmt = parsed.fmt
-
-            tags = parsed_meta.get("tags", [])
-            if isinstance(tags, str):
-                tags = [tags]
-            tags_str = ", ".join(str(t) for t in tags)
-            domain = str(parsed_meta.get("domain", default_domain))
-            status = str(parsed_meta.get("status", "raw"))
-            first_non_empty = next((ln.strip() for ln in parsed_body.splitlines() if ln.strip()), "")
-            summary = str(parsed_meta.get("summary", first_non_empty[:120]))
-            updated = str(parsed_meta.get("updated", ""))
-
-            cur.execute(
-                "INSERT INTO notes_meta VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (rel_path, parsed_title, domain, tags_str, status, summary, updated, parsed_fmt, parsed_body),
-            )
-            cur.execute(
-                "INSERT INTO notes_fts VALUES (?, ?, ?, ?, ?)",
-                (rel_path, parsed_title, tags_str, summary, parsed_body),
-            )
-            count += 1
+            mtime_ns = self._index_entry(cur, rel_path, abs_path, default_domain)
+            if mtime_ns is not None:
+                new_snapshot[rel_path] = mtime_ns
+                count += 1
 
         self.conn.commit()
         self._file_snapshot = new_snapshot
@@ -230,8 +263,8 @@ class VaultIndexer:
         clauses = ["1=1"]
         params: list[Any] = []
         if dir_prefix:
-            clauses.append("rel_path LIKE ?")
-            params.append(f"{dir_prefix.lstrip('/')}%")
+            clauses.append("rel_path LIKE ? ESCAPE '\\'")
+            params.append(f"{self._escape_like(dir_prefix.lstrip('/'))}%")
         if status:
             clauses.append("status = ?")
             params.append(status)
@@ -286,9 +319,10 @@ class VaultIndexer:
             like_clauses = []
             params = []
             for tok in tokens:
-                like_val = f"%{tok}%"
+                like_val = f"%{self._escape_like(tok)}%"
                 like_clauses.append(
-                    "(title LIKE ? OR tags LIKE ? OR summary LIKE ? OR body LIKE ?)"
+                    "(title LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' "
+                    "OR summary LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')"
                 )
                 params.extend([like_val, like_val, like_val, like_val])
             sql = (
@@ -311,18 +345,22 @@ class VaultIndexer:
         if clean in self._virtual_files:
             return self._virtual_files[clean]
 
-        # Check vault_root with strict path traversal protection
+        # Check vault_root with strict path traversal and dotfile protection
         if self.vault_root is not None:
             candidate = (self.vault_root / rel_path).resolve()
             if not candidate.is_relative_to(self.vault_root):
                 raise PermissionError(f"Access denied outside vault root: {rel_path}")
+            if any(part.startswith(".") for part in candidate.relative_to(self.vault_root).parts):
+                raise PermissionError(f"Access denied to hidden path: {rel_path}")
             if candidate.is_file():
                 return candidate
 
-        # Check workspace_root (e.g. drafts/ or exports/)
+        # Check workspace_root (e.g. drafts/ or exports/) with dotfile protection
         ws_candidate = (self.workspace_root / rel_path).resolve()
         if not ws_candidate.is_relative_to(self.workspace_root):
             raise PermissionError(f"Access denied outside workspace root: {rel_path}")
+        if any(part.startswith(".") for part in ws_candidate.relative_to(self.workspace_root).parts):
+            raise PermissionError(f"Access denied to hidden path: {rel_path}")
         if ws_candidate.is_file():
             return ws_candidate
 

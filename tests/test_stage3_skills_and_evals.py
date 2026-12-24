@@ -10,6 +10,11 @@ import unittest
 from pkm_agent.runtime.skills import PromptTemplateLoader, SkillLoader
 
 
+_HAS_DOCS = all(
+    importlib.util.find_spec(mod) is not None for mod in ("docx", "pptx", "pypdf", "reportlab")
+)
+
+
 class TestStage3SkillsAndEvals(unittest.IsolatedAsyncioTestCase):
     def test_skill_loader_catalog_and_on_demand_load(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
@@ -44,6 +49,7 @@ class TestStage3SkillsAndEvals(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(cmd_none)
         self.assertEqual(raw, "普通提问不是斜杠命令")
 
+    @unittest.skipUnless(_HAS_DOCS, "requires optional pkm-agent[docs] dependencies")
     async def test_eval_runner_golden_suite_demo_mode(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         runner_path = repo_root / "evals" / "runner.py"

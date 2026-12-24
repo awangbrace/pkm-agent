@@ -15,10 +15,13 @@ import html as html_lib
 import json
 from pathlib import Path
 import re
+import sys
 from typing import Any
+import urllib.parse
 
 
 SUPPORTED_EXPORT_FORMATS: frozenset[str] = frozenset({"md", "html", "docx", "pptx", "pdf"})
+_SAFE_URL_SCHEMES: frozenset[str] = frozenset({"", "http", "https", "mailto"})
 
 INLINE_TOKEN_RE = re.compile(
     r"(\*\*[^*]+?\*\*|`[^`]+?`|\[[^\]]+?\]\([^)]+?\)|(?<!\*)\*[^*\s][^*]*?\*(?!\*))"
@@ -50,6 +53,17 @@ def parse_inline_spans(text: str) -> list[tuple[str, str, str]]:
     return spans or [("text", text, "")]
 
 
+def _is_safe_url(url: str) -> bool:
+    stripped = url.strip()
+    if not stripped:
+        return False
+    # Reject control characters that browsers may strip before parsing scheme
+    if any(ord(ch) < 0x20 for ch in stripped):
+        return False
+    scheme = urllib.parse.urlsplit(stripped).scheme.lower()
+    return scheme in _SAFE_URL_SCHEMES
+
+
 def _inline_to_html(text: str) -> str:
     out: list[str] = []
     for kind, content, url in parse_inline_spans(text):
@@ -61,7 +75,10 @@ def _inline_to_html(text: str) -> str:
         elif kind == "code":
             out.append(f"<code>{esc}</code>")
         elif kind == "link":
-            out.append(f'<a href="{html_lib.escape(url, quote=True)}">{esc}</a>')
+            if _is_safe_url(url):
+                out.append(f'<a href="{html_lib.escape(url.strip(), quote=True)}">{esc}</a>')
+            else:
+                out.append(esc)
         else:
             out.append(esc)
     return "".join(out)
@@ -85,11 +102,15 @@ def _inline_to_reportlab(text: str) -> str:
 
 
 def default_templates_dir() -> Path:
-    """Locate bundled `templates/` directory (repo root or cwd fallback)."""
-    repo_root = Path(__file__).resolve().parents[3]
-    candidate = repo_root / "templates"
-    if candidate.is_dir():
-        return candidate
+    """Locate bundled `templates/` directory (repo root, sys.prefix share dir, or cwd fallback)."""
+    candidates = [
+        Path(__file__).resolve().parents[3] / "templates",
+        Path(sys.prefix) / "share" / "pkm-agent" / "templates",
+        Path("templates").resolve(),
+    ]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
     return Path("templates").resolve()
 
 
@@ -295,12 +316,22 @@ def _export_docx(blocks: list[MarkdownBlock], target: Path, title: str, template
             _add_docx_inline_runs(p, b.text, Pt, RGBColor)
         elif b.kind == "bullet":
             for it in b.items or []:
-                p = doc.add_paragraph(style="List Bullet")
-                _add_docx_inline_runs(p, it, Pt, RGBColor)
+                try:
+                    p = doc.add_paragraph(style="List Bullet")
+                    _add_docx_inline_runs(p, it, Pt, RGBColor)
+                except KeyError:
+                    p = doc.add_paragraph()
+                    p.add_run("• ")
+                    _add_docx_inline_runs(p, it, Pt, RGBColor)
         elif b.kind == "ordered":
-            for it in b.items or []:
-                p = doc.add_paragraph(style="List Number")
-                _add_docx_inline_runs(p, it, Pt, RGBColor)
+            for idx, it in enumerate(b.items or [], start=1):
+                try:
+                    p = doc.add_paragraph(style="List Number")
+                    _add_docx_inline_runs(p, it, Pt, RGBColor)
+                except KeyError:
+                    p = doc.add_paragraph()
+                    p.add_run(f"{idx}. ")
+                    _add_docx_inline_runs(p, it, Pt, RGBColor)
         elif b.kind == "code":
             p = doc.add_paragraph()
             run = p.add_run(b.text)
@@ -389,8 +420,10 @@ def _export_pptx(blocks: list[MarkdownBlock], target: Path, title: str, template
             p.font.size = Pt(16)
             p.font.color.rgb = RGBColor(0x94, 0xA3, 0xB8)
 
-    # Split content slides by H1/H2/HR; paginate long bullet lists and keep tables native
+    # Split content slides by H1/H2/HR; paginate long bullet lists, code blocks, and tables
     max_points_per_slide = 6
+    max_table_data_rows = 7  # +1 header row = 8 rows per slide
+    max_code_chunk_chars = 400
     slides_spec: list[dict[str, Any]] = []
     cur_title = title
     cur_points: list[str] = []
@@ -413,7 +446,15 @@ def _export_pptx(blocks: list[MarkdownBlock], target: Path, title: str, template
             _flush_points()
         elif b.kind == "table" and b.rows:
             _flush_points()
-            slides_spec.append({"title": cur_title, "points": [], "table": b.rows})
+            header_row = b.rows[0]
+            data_rows = b.rows[1:]
+            if not data_rows:
+                slides_spec.append({"title": cur_title, "points": [], "table": [header_row]})
+            else:
+                for start in range(0, len(data_rows), max_table_data_rows):
+                    page_rows = [header_row, *data_rows[start : start + max_table_data_rows]]
+                    st = cur_title if start == 0 else f"{cur_title}（续）"
+                    slides_spec.append({"title": st, "points": [], "table": page_rows})
         elif b.kind == "heading":
             cur_points.append(f"**{b.text}**")
         elif b.kind == "paragraph":
@@ -421,7 +462,11 @@ def _export_pptx(blocks: list[MarkdownBlock], target: Path, title: str, template
         elif b.kind in {"bullet", "ordered"}:
             cur_points.extend(b.items or [])
         elif b.kind == "code":
-            cur_points.append(f"`{b.text[:240]}`")
+            code_text = b.text
+            for c_start in range(0, max(1, len(code_text)), max_code_chunk_chars):
+                chunk = code_text[c_start : c_start + max_code_chunk_chars]
+                if chunk:
+                    cur_points.append(f"`{chunk}`")
     _flush_points()
 
     content_layout = prs.slide_layouts[1] if len(prs.slide_layouts) > 1 else prs.slide_layouts[0]
@@ -443,7 +488,7 @@ def _export_pptx(blocks: list[MarkdownBlock], target: Path, title: str, template
         if spec["table"]:
             if body_placeholder is not None:
                 body_placeholder.text = ""
-            rows = spec["table"][:8]
+            rows = spec["table"]
             col_n = max(len(r) for r in rows)
             tbl_shape = slide.shapes.add_table(
                 len(rows), col_n, Inches(0.75), Inches(1.75), Inches(11.8), Inches(min(4.8, 0.65 * len(rows)))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -19,6 +20,10 @@ from pkm_agent.mcp_server.parser import parse_document
 from pkm_agent.mcp_server.pkm_server import handle_tool_call
 from pkm_agent.runtime.guardrails import DEFAULT_POLICY_MAP, RiskLevel
 from pkm_agent.web_ui import PKMWebApp
+
+_HAS_DOCS = all(
+    importlib.util.find_spec(mod) is not None for mod in ("docx", "pptx", "pypdf", "reportlab")
+)
 
 
 SAMPLE_MD = """# 多源知识库设计备忘
@@ -45,6 +50,7 @@ print("hello pkm-agent")
 
 
 class TestStage4MultiSourceAndFormats(unittest.TestCase):
+    @unittest.skipUnless(_HAS_DOCS, "requires optional pkm-agent[docs] dependencies")
     def test_exporter_and_parser_roundtrip_all_formats(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
@@ -90,6 +96,7 @@ class TestStage4MultiSourceAndFormats(unittest.TestCase):
             self.assertGreaterEqual(parsed_pdf.page_count, 1)
             self.assertIn("Stage-4", parsed_pdf.body)
 
+    @unittest.skipUnless(_HAS_DOCS, "requires optional pkm-agent[docs] dependencies")
     def test_file_list_mode_and_sandbox_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -197,6 +204,7 @@ class TestStage4MultiSourceAndFormats(unittest.TestCase):
         asyncio.run(_run())
 
 
+    @unittest.skipUnless(_HAS_DOCS, "requires optional pkm-agent[docs] dependencies")
     def test_web_ui_drag_drop_multipart_upload_and_remove(self) -> None:
         import base64
 
@@ -299,6 +307,7 @@ class TestStage4MultiSourceAndFormats(unittest.TestCase):
 
         asyncio.run(_run())
 
+    @unittest.skipUnless(_HAS_DOCS, "requires optional pkm-agent[docs] dependencies")
     def test_web_ui_exports_list_and_download(self) -> None:
         import urllib.error
 
@@ -359,6 +368,7 @@ class TestStage4MultiSourceAndFormats(unittest.TestCase):
 
         asyncio.run(_run())
 
+    @unittest.skipUnless(_HAS_DOCS, "requires optional pkm-agent[docs] dependencies")
     def test_default_templates_auto_applied_for_docx_and_pptx(self) -> None:
         import docx
         import pptx
@@ -380,6 +390,7 @@ class TestStage4MultiSourceAndFormats(unittest.TestCase):
             self.assertAlmostEqual(prs.slide_height.inches, 7.5, places=2)
             self.assertGreaterEqual(len(prs.slides), 2)
 
+    @unittest.skipUnless(_HAS_DOCS, "requires optional pkm-agent[docs] dependencies")
     def test_exporter_inline_markdown_and_pptx_table_pagination(self) -> None:
         import docx
         import pptx

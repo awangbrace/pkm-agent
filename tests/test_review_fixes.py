@@ -1,0 +1,410 @@
+"""Regression tests covering all P0/P1/P2/P3 code review fixes."""
+
+from __future__ import annotations
+
+import asyncio
+import http.client
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+
+from pkm_agent import __version__
+from pkm_agent.llm.client import CLIENT_USER_AGENT, OpenAICompatLLMClient
+from pkm_agent.mcp_server import exporter, feishu_server, pkm_server
+from pkm_agent.mcp_server.feishu_server import FeishuAPIClient, handle_tool_call as feishu_handle_tool_call
+from pkm_agent.mcp_server.indexer import VaultIndexer
+from pkm_agent.mcp_server.parser import _read_zip_member_limited
+from pkm_agent.mcp_server.pkm_server import handle_tool_call as pkm_handle_tool_call
+from pkm_agent.models import AgentConfig, LLMResponse, ToolCall, ToolResult
+from pkm_agent.runtime.context import ContextBudget, ContextManager
+from pkm_agent.runtime.loop import AgentLoop
+from pkm_agent.runtime.session import SessionTree
+from pkm_agent.web_ui import PKMWebApp, WebConfigStore, _detect_lan_ip
+
+
+class TestReviewFixes(unittest.IsolatedAsyncioTestCase):
+    def test_version_consistency(self) -> None:
+        self.assertEqual(__version__, "0.7.1")
+        self.assertEqual(CLIENT_USER_AGENT, f"pkm-agent/{__version__}")
+        self.assertEqual(pkm_server.SERVER_INFO["version"], __version__)
+        self.assertEqual(feishu_server.SERVER_INFO["version"], __version__)
+
+    def test_cli_demo_smoke(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pkm_agent.cli",
+                    "--vault",
+                    str(repo_root / "sample_vault"),
+                    "--demo",
+                    "--query",
+                    "总结上下文工程要点",
+                    "--state-dir",
+                    tmp,
+                ],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            self.assertIn("research/context_engineering.md", proc.stdout)
+
+    def test_feishu_client_timeout_lark_url_frontmatter_and_root_move(self) -> None:
+        c_feishu = FeishuAPIClient(app_id="a", app_secret="b", timeout=12.5)
+        self.assertEqual(c_feishu.timeout, 12.5)
+        self.assertEqual(c_feishu.web_base_url, "https://feishu.cn")
+
+        c_lark = FeishuAPIClient(
+            user_access_token="u",
+            base_url="https://open.larksuite.com/open-apis",
+            min_interval_sec=0.0,
+        )
+        self.assertEqual(c_lark.web_base_url, "https://www.larksuite.com")
+
+        class _FakeClient(FeishuAPIClient):
+            def _http_json(self, method: str, path: str, body=None, token=None):
+                if path == "/docx/v1/documents":
+                    return {"code": 0, "data": {"document": {"document_id": "doc_lark_1"}}}
+                if path.endswith("/children"):
+                    return {"code": 0, "data": {}}
+                if path.endswith("/raw_content"):
+                    return {"code": 0, "data": {"content": "正文内容"}}
+                if path.endswith("/move"):
+                    return {"code": 0, "data": {"node": {"node_token": "nd_root"}}}
+                if "/wiki/v2/spaces/get_node" in path:
+                    return {
+                        "code": 0,
+                        "data": {
+                            "node": {
+                                "obj_token": "doc_1",
+                                "obj_type": "docx",
+                                "title": '标题: 含冒号 "引号"\n换行',
+                            }
+                        },
+                    }
+                raise AssertionError(f"Unexpected: {method} {path}")
+
+        fake = _FakeClient(
+            user_access_token="u",
+            base_url="https://open.larksuite.com/open-apis",
+            min_interval_sec=0.0,
+        )
+        created = fake.create_doc("测试", "# Hi")
+        self.assertEqual(created["url"], "https://www.larksuite.com/docx/doc_lark_1")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state = Path(tmp) / "state"
+            out, is_err = feishu_handle_tool_call(
+                fake, vault, state, "feishu_sync_to_vault", {"doc_url_or_token": "https://x.feishu.cn/wiki/wik123"}
+            )
+            self.assertFalse(is_err, out)
+            synced_file = vault / json.loads(out)["rel_path"]
+            synced_text = synced_file.read_text(encoding="utf-8")
+            self.assertIn('title: "标题: 含冒号 \\"引号\\"\\n换行"', synced_text)
+
+            # Root wiki node move with empty orig_parent_token must succeed
+            mv_out, mv_err = feishu_handle_tool_call(
+                fake,
+                vault,
+                state,
+                "feishu_move_item",
+                {
+                    "plan_id": "plan_root",
+                    "mode": "wiki",
+                    "space_id": "sp1",
+                    "item_token": "nd_root",
+                    "orig_parent_token": "",
+                    "target_parent_token": "nd_folder",
+                },
+            )
+            self.assertFalse(mv_err, mv_out)
+            self.assertEqual(json.loads(mv_out)["status"], "moved")
+
+    async def test_session_fork_and_compaction_persist_across_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sfile = Path(tmp) / "sessions" / "persist.jsonl"
+            tree = SessionTree(sfile, "persist")
+            n1 = tree.append({"role": "user", "content": "问题一"})
+            tree.append({"role": "assistant", "content": "分支A"})
+            tree.fork(n1)
+
+            reloaded = SessionTree(sfile, "persist")
+            self.assertEqual(reloaded.head_id, n1)
+            self.assertEqual([m["content"] for m in reloaded.get_branch_messages()], ["问题一"])
+
+            # Fork to root (None) persists too
+            reloaded.fork(None)
+            reloaded_root = SessionTree(sfile, "persist")
+            self.assertIsNone(reloaded_root.head_id)
+            self.assertEqual(reloaded_root.get_branch_messages(), [])
+
+            # Compaction persists in active context while full branch history stays intact
+            sfile2 = Path(tmp) / "sessions" / "compact.jsonl"
+            s2 = SessionTree(sfile2, "compact")
+            ctx = ContextManager(
+                system_prompt="SYS",
+                budget=ContextBudget(max_context_chars=400, compact_ratio=0.75, keep_recent_messages=2),
+                session=s2,
+            )
+            ctx.append_user("U1 " + "x" * 160)
+            ctx.append_assistant("A1 " + "y" * 160)
+            ctx.append_user("U2 " + "z" * 160)
+            ctx.append_assistant("A2")
+            self.assertTrue(ctx.maybe_compact())
+
+            s2_reloaded = SessionTree(sfile2, "compact")
+            self.assertEqual(len(s2_reloaded.get_branch_messages()), 4)
+            ctx_reloaded = ContextManager(system_prompt="SYS", session=s2_reloaded)
+            msgs = ctx_reloaded.build_messages()
+            self.assertIn("[上下文自动压缩摘要", msgs[1]["content"])
+            self.assertEqual(msgs[-1]["content"], "A2")
+
+    async def test_cross_thread_approval_resolve_and_lan_ip(self) -> None:
+        # _detect_lan_ip must not raise NameError for missing socket import
+        ip = _detect_lan_ip()
+        self.assertIsInstance(ip, str)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = PKMWebApp(vault_dir=None, state_dir=Path(tmp), host="127.0.0.1", port=0)
+            app.approval_handler.set_loop(asyncio.get_running_loop())
+            from pkm_agent.runtime.guardrails import RiskLevel
+
+            req_task = asyncio.create_task(
+                app.approval_handler.request_approval(
+                    ToolCall("t1", "write_draft", {"filename": "x.md"}),
+                    RiskLevel.LOW_WRITE,
+                    '{"filename": "x.md"}',
+                )
+            )
+            await asyncio.sleep(0.05)
+            aid = app.approval_handler.list_pending()[0]["approval_id"]
+
+            result_holder: list[bool] = []
+
+            def _worker() -> None:
+                result_holder.append(app.approval_handler.resolve(aid, True, "ok from ws thread"))
+
+            th = threading.Thread(target=_worker)
+            th.start()
+            await asyncio.to_thread(th.join, 5.0)
+            self.assertEqual(result_holder, [True])
+            decision = await asyncio.wait_for(req_task, timeout=2.0)
+            self.assertTrue(decision.approved)
+
+    def test_security_sandboxing_and_html_link_sanitization(self) -> None:
+        # HTML link sanitization blocks javascript: and data:
+        safe_html = exporter._inline_to_html("[ok](https://example.com) [bad](javascript:alert(1)) [d](data:text/html,x)")
+        self.assertIn('<a href="https://example.com">ok</a>', safe_html)
+        self.assertNotIn("javascript:", safe_html)
+        self.assertNotIn("data:text/html", safe_html)
+        self.assertIn("bad", safe_html)
+
+        # call_id path traversal sanitized in ContextManager
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp) / "offload"
+            ctx = ContextManager(
+                system_prompt="SYS",
+                budget=ContextBudget(max_tool_output_chars=50),
+                tmp_dir=tmp_dir,
+            )
+            ctx.append_tool_result(
+                ToolResult(call_id="../../escape_attempt", tool_name="read_note", ok=True, content="A" * 200)
+            )
+            self.assertFalse((Path(tmp).parent / "escape_attempt.txt").exists())
+            self.assertTrue(list(tmp_dir.glob("*.txt")))
+
+        # Hidden dotfile blocked in read_note, template_path sandboxed in export_document
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            outside = Path(tmp) / "outside.docx"
+            vault.mkdir()
+            (vault / ".env").write_text("SECRET=1", encoding="utf-8")
+            (vault / "note.md").write_text("# Visible\nHello 100%_real", encoding="utf-8")
+            outside.write_bytes(b"fake")
+
+            indexer = VaultIndexer(vault_root=vault, workspace_root=vault)
+            with self.assertRaises(PermissionError):
+                indexer.read_note(".env")
+
+            # SQL LIKE wildcards escaped in list_notes
+            self.assertEqual(indexer.list_notes(dir_prefix="%"), [])
+            self.assertEqual(indexer.list_notes(dir_prefix="_"), [])
+
+            # template_path outside allowed roots rejected
+            msg, is_err = pkm_handle_tool_call(
+                indexer,
+                "export_document",
+                {"filename": "out.html", "format": "html", "content": "# hi", "template_path": str(outside)},
+            )
+            self.assertTrue(is_err)
+            self.assertIn("outside allowed directories", msg)
+
+        # Incremental upload indexing without vault_root
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            up_dir = ws / "uploads" / "default"
+            up_dir.mkdir(parents=True)
+            indexer = VaultIndexer(vault_root=None, workspace_root=ws)
+            self.assertEqual(indexer.list_notes(), [])
+            new_file = up_dir / "dropped.md"
+            new_file.write_text("# Dropped\nUniqueUploadTokenXYZ", encoding="utf-8")
+            hits = indexer.search_notes("UniqueUploadTokenXYZ")
+            self.assertEqual(len(hits), 1)
+            self.assertIn("dropped.md", hits[0]["rel_path"])
+
+        # Zip member size guard
+        import io
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("word/document.xml", b"a" * 1024)
+        buf.seek(0)
+        with zipfile.ZipFile(buf, "r") as zf:
+            with self.assertRaises(ValueError):
+                _read_zip_member_limited(zf, "word/document.xml", max_bytes=128)
+
+    async def test_agent_loop_budget_exceeded_no_dangling_tool_calls(self) -> None:
+        class _OverBudgetLLM:
+            async def chat(self, messages, tools, session_id=""):
+                return LLMResponse(
+                    content="调用工具",
+                    tool_calls=[ToolCall(id="tc_over", name="list_notes", arguments={})],
+                    prompt_tokens=600,
+                    completion_tokens=500,
+                )
+
+        class _DummyMCP:
+            def list_tools(self):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session = SessionTree(Path(tmp) / "sessions" / "b.jsonl", "b")
+            ctx = ContextManager(system_prompt="SYS", session=session, tmp_dir=Path(tmp) / "tmp")
+            loop = AgentLoop(
+                llm=_OverBudgetLLM(),
+                context=ctx,
+                mcp=_DummyMCP(),  # type: ignore[arg-type]
+                config=AgentConfig(max_total_tokens=1000, state_dir=tmp),
+            )
+            res = await loop.run("test")
+            self.assertEqual(res.status, "budget_exceeded")
+            # No dangling assistant message with tool_calls in session history
+            self.assertFalse(any(m.get("tool_calls") for m in session.get_branch_messages()))
+
+    def test_llm_parse_raw_response_edge_cases(self) -> None:
+        with self.assertRaises(RuntimeError):
+            OpenAICompatLLMClient.parse_raw_response("")
+        with self.assertRaises(RuntimeError):
+            OpenAICompatLLMClient.parse_raw_response(json.dumps({"error": {"message": "bad"}}))
+        with self.assertRaises(RuntimeError):
+            OpenAICompatLLMClient.parse_raw_response(json.dumps({"choices": []}))
+
+        parsed = OpenAICompatLLMClient.parse_raw_response(
+            json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {"id": "1", "function": {"name": "a", "arguments": ""}},
+                                    {"id": "2", "function": {"name": "b", "arguments": "{broken"}},
+                                ],
+                            }
+                        }
+                    ]
+                }
+            )
+        )
+        self.assertEqual(parsed.tool_calls[0].arguments, {})
+        self.assertEqual(parsed.tool_calls[1].arguments, {"_raw_arguments": "{broken"})
+
+    async def test_web_ui_http_hardening_and_config_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            store = WebConfigStore(state)
+            store.update({"provider": "deepseek", "api_key": "sk-live-secret-12345"})
+            mode = stat.S_IMODE(store.config_file.stat().st_mode)
+            self.assertEqual(mode, 0o600)
+
+            app = PKMWebApp(
+                vault_dir=None,
+                state_dir=state,
+                host="127.0.0.1",
+                port=0,
+                auth_token="tok-123",
+            )
+            host, port = await app.start_server()
+            base = f"http://{host}:{port}"
+            try:
+                def _raw_post(path: str, headers: dict[str, str], body: bytes) -> tuple[int, str]:
+                    conn = http.client.HTTPConnection(host, port, timeout=5)
+                    conn.request("POST", path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    data = resp.read().decode("utf-8", errors="replace")
+                    conn.close()
+                    return resp.status, data
+
+                # Negative / non-numeric Content-Length -> 400
+                code_neg, _ = await asyncio.to_thread(
+                    _raw_post, "/api/auth/login", {"Content-Length": "-5"}, b""
+                )
+                self.assertEqual(code_neg, 400)
+                code_bad, _ = await asyncio.to_thread(
+                    _raw_post, "/api/auth/login", {"Content-Length": "abc"}, b""
+                )
+                self.assertEqual(code_bad, 400)
+
+                # Invalid JSON body -> 400
+                code_json, _ = await asyncio.to_thread(
+                    _raw_post,
+                    "/api/auth/login",
+                    {"Content-Type": "application/json"},
+                    b"{not-json",
+                )
+                self.assertEqual(code_json, 400)
+
+                # Untrusted base_url on preset provider in /api/models -> 400 (no key exfiltration)
+                def _get_models() -> int:
+                    req = urllib.request.Request(
+                        f"{base}/api/models?provider=deepseek&base_url=https://evil.example.com/v1",
+                        headers={"Authorization": "Bearer tok-123"},
+                    )
+                    try:
+                        urllib.request.urlopen(req, timeout=5)
+                        return 200
+                    except urllib.error.HTTPError as exc:
+                        return exc.code
+
+                self.assertEqual(await asyncio.to_thread(_get_models), 400)
+
+                # Non-challenge Feishu webhook without verification token under auth_token -> 403
+                wh_code, _ = await asyncio.to_thread(
+                    _raw_post,
+                    "/api/feishu/events",
+                    {"Content-Type": "application/json"},
+                    json.dumps({"header": {"event_type": "im.message.receive_v1"}, "event": {}}).encode("utf-8"),
+                )
+                self.assertEqual(wh_code, 403)
+            finally:
+                await app.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -32,3 +32,9 @@ pkm-agent-feishu-setup = "pkm_agent.feishu_setup:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.data-files]
+"share/pkm-agent/skills/curate_notes" = ["skills/curate_notes/SKILL.md"]
+"share/pkm-agent/skills/write_tech_doc" = ["skills/write_tech_doc/SKILL.md"]
+"share/pkm-agent/prompts" = ["prompts/brief.md", "prompts/curate.md", "prompts/feishu_tidy.md"]
+"share/pkm-agent/templates" = ["templates/reference.docx", "templates/slides_master.pptx"]

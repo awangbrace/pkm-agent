@@ -154,6 +154,21 @@ class AgentLoop:
                     "tool_calls": [tc.name for tc in response.tool_calls],
                 },
             )
+            if response.tool_calls and total_tokens >= self.config.max_total_tokens:
+                self._trace_event(
+                    trace_file,
+                    "budget_exceeded",
+                    {"step": step, "total_tokens": total_tokens, "cache_hit_tokens": total_cache_hits},
+                )
+                return AgentRunResult(
+                    status="budget_exceeded",
+                    final_answer="已达到单次运行 Token 预算上限，任务提前中止。",
+                    steps_taken=step,
+                    total_tokens=total_tokens,
+                    cache_hit_tokens=total_cache_hits,
+                    trace_path=str(trace_file),
+                )
+
             self.context.append_assistant(
                 content=response.content,
                 tool_calls=response.tool_calls,
@@ -169,16 +184,6 @@ class AgentLoop:
                 return AgentRunResult(
                     status="completed",
                     final_answer=response.content,
-                    steps_taken=step,
-                    total_tokens=total_tokens,
-                    cache_hit_tokens=total_cache_hits,
-                    trace_path=str(trace_file),
-                )
-
-            if total_tokens >= self.config.max_total_tokens:
-                return AgentRunResult(
-                    status="budget_exceeded",
-                    final_answer="已达到单次运行 Token 预算上限，任务提前中止。",
                     steps_taken=step,
                     total_tokens=total_tokens,
                     cache_hit_tokens=total_cache_hits,

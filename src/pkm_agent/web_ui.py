@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextvars
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from dataclasses import dataclass, field
@@ -20,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import sys
 from typing import Any
 import urllib.parse
@@ -28,7 +30,13 @@ import uuid
 from pkm_agent.cli import SYSTEM_PROMPT
 from pkm_agent.feishu_bot import FeishuBotBridge, FeishuLongConnectionRunner, build_hitl_approval_card
 from pkm_agent.feishu_setup import get_permissions_json, is_lark_oapi_installed, verify_feishu_credentials
-from pkm_agent.llm.client import create_llm_client, fetch_provider_models, list_provider_presets
+from pkm_agent.llm.client import (
+    PROVIDER_PRESETS,
+    create_llm_client,
+    fetch_provider_models,
+    list_provider_presets,
+    normalize_provider_name,
+)
 from pkm_agent.models import AgentConfig, ToolCall
 from pkm_agent.runtime.context import ContextManager
 from pkm_agent.runtime.guardrails import ApprovalDecision, HITLInterceptor, RiskLevel
@@ -142,7 +150,19 @@ class WebConfigStore:
                 self._data[key] = str(val or "").strip()
 
         self.config_file.parent.mkdir(parents=True, exist_ok=True)
-        self.config_file.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
+        raw_json = json.dumps(self._data, ensure_ascii=False, indent=2).encode("utf-8")
+        tmp_file = self.config_file.parent / f".{self.config_file.name}.{uuid.uuid4().hex}.tmp"
+        fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_json)
+            os.replace(tmp_file, self.config_file)
+        except Exception:
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         try:
             os.chmod(self.config_file, 0o600)
         except OSError:
@@ -177,10 +197,15 @@ class WebApprovalHandler:
     def __init__(self, on_event: Any, session_id_getter: Any) -> None:
         self._on_event = on_event
         self._session_id_getter = session_id_getter
+        self._loop: asyncio.AbstractEventLoop | None = None
         self.pending: dict[str, PendingApproval] = {}
+
+    def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
 
     async def request_approval(self, call: ToolCall, risk: RiskLevel, preview: str) -> ApprovalDecision:
         loop = asyncio.get_running_loop()
+        self._loop = loop
         approval_id = uuid.uuid4().hex[:8]
         fut: asyncio.Future[ApprovalDecision] = loop.create_future()
         item = PendingApproval(
@@ -199,17 +224,46 @@ class WebApprovalHandler:
         finally:
             self.pending.pop(approval_id, None)
 
-    def resolve(self, approval_id: str, approved: bool, feedback: str = "") -> bool:
+    async def _resolve_on_loop(self, approval_id: str, approved: bool, feedback: str = "") -> bool:
         item = self.pending.get(approval_id)
         if item is None or item.future.done():
             return False
         item.future.set_result(ApprovalDecision(approved=approved, feedback=feedback))
-        asyncio.create_task(
+        task = asyncio.create_task(
             self._on_event(
                 "hitl_resolved",
                 {"approval_id": approval_id, "approved": approved, "feedback": feedback},
             )
         )
+        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        return True
+
+    def resolve(self, approval_id: str, approved: bool, feedback: str = "") -> bool:
+        running_loop: asyncio.AbstractEventLoop | None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if self._loop is not None and self._loop.is_running() and running_loop is not self._loop:
+            fut = asyncio.run_coroutine_threadsafe(
+                self._resolve_on_loop(approval_id, approved, feedback),
+                self._loop,
+            )
+            return bool(fut.result(timeout=5.0))
+
+        item = self.pending.get(approval_id)
+        if item is None or item.future.done():
+            return False
+        item.future.set_result(ApprovalDecision(approved=approved, feedback=feedback))
+        if running_loop is not None:
+            task = running_loop.create_task(
+                self._on_event(
+                    "hitl_resolved",
+                    {"approval_id": approval_id, "approved": approved, "feedback": feedback},
+                )
+            )
+            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
         return True
 
     def list_pending(self) -> list[dict[str, Any]]:
@@ -242,11 +296,14 @@ class PKMWebApp:
         self.config_store = WebConfigStore(self.state_dir)
         self.mcp = MCPClientManager()
         self._sse_queues: set[asyncio.Queue[tuple[str, dict[str, Any]]]] = set()
-        self._active_session_id = "default"
+        self._session_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+            "pkm_current_session_id", default="default"
+        )
         self._session_locks: dict[str, asyncio.Lock] = {}
+        self._sync_lock = asyncio.Lock()
         self.approval_handler = WebApprovalHandler(
             on_event=self._emit_event,
-            session_id_getter=lambda: self._active_session_id,
+            session_id_getter=lambda: self._session_id_var.get(),
         )
         self.feishu_bot = FeishuBotBridge(
             run_agent_fn=self._run_session_query,
@@ -414,7 +471,6 @@ class PKMWebApp:
             )
 
         if saved:
-            await self._sync_pkm_server()
             await self._emit_event("files_uploaded", {"session_id": safe_sid, "uploaded": saved})
         return saved, rejected
 
@@ -425,22 +481,25 @@ class PKMWebApp:
         return ws
 
     async def _sync_pkm_server(self) -> None:
-        src_dir = str(Path(__file__).resolve().parents[1])
-        ws = self._effective_workspace_dir()
-        vault = self._effective_vault_dir()
-        files = self._effective_source_files()
-        cmd = [sys.executable, "-m", "pkm_agent.mcp_server.pkm_server", "--workspace", str(ws)]
-        if vault is not None:
-            cmd.extend(["--vault", str(vault)])
-        if files:
-            cmd.append("--files")
-            cmd.extend(str(f) for f in files)
-        await self.mcp.connect_server(name="pkm", command=cmd, env={"PYTHONPATH": src_dir})
+        async with self._sync_lock:
+            src_dir = str(Path(__file__).resolve().parents[1])
+            ws = self._effective_workspace_dir()
+            vault = self._effective_vault_dir()
+            files = self._effective_source_files()
+            cmd = [sys.executable, "-m", "pkm_agent.mcp_server.pkm_server", "--workspace", str(ws)]
+            if vault is not None:
+                cmd.extend(["--vault", str(vault)])
+            if files:
+                cmd.append("--files")
+                cmd.extend(str(f) for f in files)
+            await self.mcp.connect_server(name="pkm", command=cmd, env={"PYTHONPATH": src_dir})
 
     async def startup(self) -> None:
+        loop = asyncio.get_running_loop()
+        self.approval_handler.set_loop(loop)
         self.feishu_ws = FeishuLongConnectionRunner(
             bridge=self.feishu_bot,
-            main_loop=asyncio.get_running_loop(),
+            main_loop=loop,
         )
         await self._sync_pkm_server()
         await self._sync_feishu_services()
@@ -572,45 +631,48 @@ class PKMWebApp:
     async def _run_session_query(self, session_id: str, query: str) -> str:
         lock = self._session_locks.setdefault(session_id, asyncio.Lock())
         async with lock:
-            self._active_session_id = session_id
-            await self._emit_event("run_started", {"session_id": session_id, "query": query})
-            session = self._load_session(session_id)
-            cfg = self.config_store.get_raw()
-            guardrails = HITLInterceptor(
-                handler=self.approval_handler,
-                auto_approve_low_write=bool(cfg.get("auto_approve_low_write", False)),
-            )
-            expanded_query, _ = self.prompt_loader.expand(query)
-            full_sys = SYSTEM_PROMPT + self.skill_loader.build_catalog_prompt()
-            ctx = ContextManager(system_prompt=full_sys, session=session, tmp_dir=self.state_dir / "tmp")
-            loop = create_engine(
-                str(cfg.get("engine") or "react"),
-                llm=self._build_llm(),
-                context=ctx,
-                mcp=self.mcp,
-                guardrails=guardrails,
-                config=AgentConfig(max_steps=12, state_dir=str(self.state_dir)),
-                skill_loader=self.skill_loader,
-            )
+            token = self._session_id_var.set(session_id)
             try:
-                result = await loop.run(expanded_query, session_id=session_id)
-                await self._emit_event(
-                    "run_completed",
-                    {
-                        "session_id": session_id,
-                        "status": result.status,
-                        "final_answer": result.final_answer,
-                        "steps_taken": result.steps_taken,
-                        "total_tokens": result.total_tokens,
-                        "cache_hit_tokens": result.cache_hit_tokens,
-                        "head_id": session.head_id,
-                    },
+                await self._emit_event("run_started", {"session_id": session_id, "query": query})
+                session = self._load_session(session_id)
+                cfg = self.config_store.get_raw()
+                guardrails = HITLInterceptor(
+                    handler=self.approval_handler,
+                    auto_approve_low_write=bool(cfg.get("auto_approve_low_write", False)),
                 )
-                return result.final_answer
-            except Exception as exc:
-                err_msg = f"{type(exc).__name__}: {exc}"
-                await self._emit_event("run_error", {"session_id": session_id, "error": err_msg})
-                raise
+                expanded_query, _ = self.prompt_loader.expand(query)
+                full_sys = SYSTEM_PROMPT + self.skill_loader.build_catalog_prompt()
+                ctx = ContextManager(system_prompt=full_sys, session=session, tmp_dir=self.state_dir / "tmp")
+                loop = create_engine(
+                    str(cfg.get("engine") or "react"),
+                    llm=self._build_llm(),
+                    context=ctx,
+                    mcp=self.mcp,
+                    guardrails=guardrails,
+                    config=AgentConfig(max_steps=12, state_dir=str(self.state_dir)),
+                    skill_loader=self.skill_loader,
+                )
+                try:
+                    result = await loop.run(expanded_query, session_id=session_id)
+                    await self._emit_event(
+                        "run_completed",
+                        {
+                            "session_id": session_id,
+                            "status": result.status,
+                            "final_answer": result.final_answer,
+                            "steps_taken": result.steps_taken,
+                            "total_tokens": result.total_tokens,
+                            "cache_hit_tokens": result.cache_hit_tokens,
+                            "head_id": session.head_id,
+                        },
+                    )
+                    return result.final_answer
+                except Exception as exc:
+                    err_msg = f"{type(exc).__name__}: {exc}"
+                    await self._emit_event("run_error", {"session_id": session_id, "error": err_msg})
+                    raise
+            finally:
+                self._session_id_var.reset(token)
 
     # ---- Minimal Async HTTP/1.1 + SSE Server ----
 
@@ -718,7 +780,14 @@ class PKMWebApp:
                     k, v = hline.decode("latin-1").split(":", 1)
                     headers[k.strip().lower()] = v.strip()
 
-            content_length = int(headers.get("content-length") or "0")
+            try:
+                content_length = int(headers.get("content-length") or "0")
+            except ValueError:
+                await self._send_json(writer, 400, {"error": "Invalid Content-Length header"})
+                return
+            if content_length < 0:
+                await self._send_json(writer, 400, {"error": "Negative Content-Length header"})
+                return
             if content_length > MAX_UPLOAD_BYTES:
                 await self._send_json(writer, 413, {"error": f"File too large (max {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)"})
                 return
@@ -735,7 +804,12 @@ class PKMWebApp:
                 await self._handle_sse(writer)
                 return
 
-            await self._route_request(method, path, raw_body, writer, headers)
+            await self._route_request(method, path, raw_body, writer, headers, query_string=parsed_url.query)
+        except json.JSONDecodeError as exc:
+            try:
+                await self._send_json(writer, 400, {"error": f"Invalid JSON body: {exc}"})
+            except Exception:
+                pass
         except Exception as exc:
             try:
                 await self._send_json(writer, 500, {"error": f"{type(exc).__name__}: {exc}"})
@@ -755,6 +829,7 @@ class PKMWebApp:
         raw_body: bytes,
         writer: asyncio.StreamWriter,
         headers: dict[str, str] | None = None,
+        query_string: str = "",
     ) -> None:
         if method == "GET" and path == "/":
             await self._send_response(writer, 200, WEB_UI_HTML.encode("utf-8"), "text/html; charset=utf-8")
@@ -818,12 +893,48 @@ class PKMWebApp:
 
         if method == "GET" and path == "/api/models":
             cfg = self.config_store.get_raw()
-            q = urllib.parse.parse_qs(parsed_url.query)
+            q = urllib.parse.parse_qs(query_string)
             prov = (q.get("provider") or [cfg.get("provider", "deepseek")])[0]
-            burl = (q.get("base_url") or [cfg.get("base_url", "")])[0]
+            norm_prov = normalize_provider_name(prov)
+            saved_prov = normalize_provider_name(str(cfg.get("provider") or "demo"))
+            saved_base = str(cfg.get("base_url") or "").strip()
+            burl = ((q.get("base_url") or [saved_base if norm_prov == saved_prov else ""])[0] or "").strip()
+
+            api_key_to_use = str(cfg.get("api_key") or "")
+            if burl:
+                parsed_burl = urllib.parse.urlsplit(burl)
+                if parsed_burl.scheme.lower() not in {"http", "https"} or not parsed_burl.netloc:
+                    await self._send_json(writer, 400, {"provider": prov, "models": [], "error": "Invalid base_url"})
+                    return
+                req_origin = (parsed_burl.scheme.lower(), parsed_burl.netloc.lower())
+                trusted_origins: set[tuple[str, str]] = set()
+                preset = PROVIDER_PRESETS.get(norm_prov)
+                if preset and preset.default_base_url:
+                    p_def = urllib.parse.urlsplit(preset.default_base_url)
+                    if p_def.scheme and p_def.netloc:
+                        trusted_origins.add((p_def.scheme.lower(), p_def.netloc.lower()))
+                if norm_prov == saved_prov and saved_base:
+                    p_saved = urllib.parse.urlsplit(saved_base)
+                    if p_saved.scheme and p_saved.netloc:
+                        trusted_origins.add((p_saved.scheme.lower(), p_saved.netloc.lower()))
+                if req_origin not in trusted_origins:
+                    if norm_prov != "custom":
+                        await self._send_json(
+                            writer,
+                            400,
+                            {
+                                "provider": prov,
+                                "models": [],
+                                "error": "Untrusted base_url for provider; save base_url in config first.",
+                            },
+                        )
+                        return
+                    # Do not forward stored API key to an unconfigured custom origin
+                    api_key_to_use = ""
+
             try:
                 models = await asyncio.to_thread(
-                    fetch_provider_models, prov, str(cfg.get("api_key") or ""), burl
+                    fetch_provider_models, prov, api_key_to_use, burl
                 )
                 await self._send_json(
                     writer,
@@ -860,7 +971,7 @@ class PKMWebApp:
             await self._send_json(writer, 200, {"sessions": self._list_sessions()})
             return
 
-        if method == "GET" and path.startswith("/api/sessions/"):
+        if method == "GET" and path.startswith("/api/sessions/") and not path.endswith("/fork"):
             sid = urllib.parse.unquote(path[len("/api/sessions/") :]).strip("/")
             tree = self._load_session(sid)
             nodes_out = []
@@ -991,7 +1102,6 @@ class PKMWebApp:
                 return
             target.unlink()
             self._uploaded_files = [f for f in self._uploaded_files if f.resolve() != target]
-            await self._sync_pkm_server()
             await self._send_json(writer, 200, {"removed": rel_id, "uploaded_files": self._list_uploaded_files()})
             return
 
@@ -1076,6 +1186,19 @@ class PKMWebApp:
 
         if method == "POST" and path == "/api/feishu/events":
             payload = json.loads(raw_body.decode("utf-8") or "{}")
+            expected_vtoken = str(self.config_store.get_raw().get("feishu_verification_token") or "").strip()
+            if (
+                self.auth_token
+                and payload.get("type") != "url_verification"
+                and not expected_vtoken
+                and not self._is_authorized(headers or {})
+            ):
+                await self._send_json(
+                    writer,
+                    403,
+                    {"error": "feishu_verification_token is required when auth_token is enabled"},
+                )
+                return
             status_code, resp_body = self.feishu_bot.handle_webhook_payload(payload)
             await self._send_json(writer, status_code, resp_body)
             return
@@ -1232,7 +1355,7 @@ WEB_UI_HTML = """<!doctype html>
         </div>
         <div id="feishuQuickMsg" style="font-size:12px;color:var(--accent);"></div>
       </div>
-      <label style="flex-direction:row;align-items:center;"><input id="cfg_feishu_enabled" type="checkbox" /> 启用飞书云文档与目录整理 MCP（7 工具）</label>
+      <label style="flex-direction:row;align-items:center;"><input id="cfg_feishu_enabled" type="checkbox" /> 启用飞书云文档与目录整理 MCP（11 工具）</label>
       <label>FEISHU_APP_ID <input id="cfg_feishu_app_id" type="text" placeholder="cli_..." /></label>
       <label>FEISHU_APP_SECRET（留空保持原值）<input id="cfg_feishu_app_secret" type="password" /></label>
       <label>FEISHU_USER_ACCESS_TOKEN（个人云空间可选）<input id="cfg_feishu_uat" type="password" /></label>
@@ -1334,13 +1457,46 @@ WEB_UI_HTML = """<!doctype html>
         wsBadge.textContent = data.config.feishu_bot_enabled ? `飞书机器人: ${data.config.feishu_bot_mode}` : "飞书机器人: 未启用";
       }
 
-      document.getElementById("toolPills").innerHTML = data.tools.map(t => `<span class="pill" title="${t.description}">${t.name}</span>`).join("");
+      const toolPillsEl = document.getElementById("toolPills");
+      toolPillsEl.innerHTML = "";
+      for (const t of data.tools || []) {
+        const span = document.createElement("span");
+        span.className = "pill";
+        span.title = String(t.description || "");
+        span.textContent = String(t.name || "");
+        toolPillsEl.appendChild(span);
+      }
       renderUploadedFiles(data.uploaded_files || []);
       renderExportedFiles(data.exported_files || []);
       const sl = document.getElementById("sessionList");
-      sl.innerHTML = data.sessions.map(s =>
-        `<div class="list-item ${s.session_id === currentSession ? 'active' : ''}" onclick="loadSession('${escapeHtml(s.session_id)}')"><div><span style="font-size:10px;padding:1px 5px;border-radius:4px;margin-right:4px;background:${s.channel === 'feishu' ? '#dbeafe;color:#1d4ed8' : '#e2e8f0;color:#334155'}">${s.channel === 'feishu' ? '飞书' : 'Web'}</span>${escapeHtml(s.session_id)}</div><div style="font-size:11px;color:var(--muted)">${escapeHtml(s.updated)}</div></div>`
-      ).join("") || '<div style="font-size:12px;color:var(--muted)">暂无历史会话</div>';
+      sl.innerHTML = "";
+      const sessions = data.sessions || [];
+      if (!sessions.length) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "font-size:12px;color:var(--muted)";
+        empty.textContent = "暂无历史会话";
+        sl.appendChild(empty);
+      } else {
+        for (const s of sessions) {
+          const item = document.createElement("div");
+          item.className = "list-item" + (s.session_id === currentSession ? " active" : "");
+          item.addEventListener("click", () => loadSession(s.session_id));
+          const titleDiv = document.createElement("div");
+          const tag = document.createElement("span");
+          tag.style.cssText = s.channel === "feishu"
+            ? "font-size:10px;padding:1px 5px;border-radius:4px;margin-right:4px;background:#dbeafe;color:#1d4ed8"
+            : "font-size:10px;padding:1px 5px;border-radius:4px;margin-right:4px;background:#e2e8f0;color:#334155";
+          tag.textContent = s.channel === "feishu" ? "飞书" : "Web";
+          titleDiv.appendChild(tag);
+          titleDiv.appendChild(document.createTextNode(String(s.session_id || "")));
+          const updatedDiv = document.createElement("div");
+          updatedDiv.style.cssText = "font-size:11px;color:var(--muted)";
+          updatedDiv.textContent = String(s.updated || "");
+          item.appendChild(titleDiv);
+          item.appendChild(updatedDiv);
+          sl.appendChild(item);
+        }
+      }
       pendingApprovals = data.pending_approvals || [];
       renderApprovals();
     }
@@ -1357,7 +1513,10 @@ WEB_UI_HTML = """<!doctype html>
         if (m.reasoning_content) {
           const det = document.createElement("details");
           det.className = "reasoning";
-          det.innerHTML = `<summary>思考过程</summary>${escapeHtml(m.reasoning_content)}`;
+          const sum = document.createElement("summary");
+          sum.textContent = "思考过程";
+          det.appendChild(sum);
+          det.appendChild(document.createTextNode(String(m.reasoning_content)));
           div.appendChild(det);
         }
         const body = document.createElement("div");
@@ -1366,9 +1525,15 @@ WEB_UI_HTML = """<!doctype html>
         chat.appendChild(div);
       }
       chat.scrollTop = chat.scrollHeight;
-      document.getElementById("treeList").innerHTML = (data.nodes || []).map(n =>
-        `<div class="node-item ${n.is_head ? 'head' : ''}" onclick="forkNode('${n.id}')">[${n.id}] ${n.role}: ${escapeHtml(n.preview)}</div>`
-      ).join("");
+      const treeList = document.getElementById("treeList");
+      treeList.innerHTML = "";
+      for (const n of data.nodes || []) {
+        const nd = document.createElement("div");
+        nd.className = "node-item" + (n.is_head ? " head" : "");
+        nd.textContent = `[${n.id}] ${n.role}: ${n.preview || ""}`;
+        nd.addEventListener("click", () => forkNode(n.id));
+        treeList.appendChild(nd);
+      }
       fetchStatus();
     }
 
@@ -1402,16 +1567,38 @@ WEB_UI_HTML = """<!doctype html>
 
     function renderApprovals() {
       const el = document.getElementById("approvals");
-      el.innerHTML = pendingApprovals.map(a => `
-        <div class="approval-card">
-          <div><strong>[HITL 审批 #${a.approval_id}]</strong> 工具：<code>${a.tool_name}</code>（风险：${a.risk}，会话：${a.session_id}）</div>
-          <pre>${escapeHtml(a.preview)}</pre>
-          <div class="row">
-            <button class="ok" onclick="resolveApproval('${a.approval_id}', true)">批准执行</button>
-            <button class="danger" onclick="resolveApproval('${a.approval_id}', false)">拒绝并反馈</button>
-          </div>
-        </div>
-      `).join("");
+      el.innerHTML = "";
+      for (const a of pendingApprovals) {
+        const card = document.createElement("div");
+        card.className = "approval-card";
+        const header = document.createElement("div");
+        const strong = document.createElement("strong");
+        strong.textContent = `[HITL 审批 #${a.approval_id}]`;
+        header.appendChild(strong);
+        header.appendChild(document.createTextNode(" 工具："));
+        const codeEl = document.createElement("code");
+        codeEl.textContent = String(a.tool_name || "");
+        header.appendChild(codeEl);
+        header.appendChild(document.createTextNode(`（风险：${a.risk}，会话：${a.session_id}）`));
+        const pre = document.createElement("pre");
+        pre.textContent = String(a.preview || "");
+        const row = document.createElement("div");
+        row.className = "row";
+        const okBtn = document.createElement("button");
+        okBtn.className = "ok";
+        okBtn.textContent = "批准执行";
+        okBtn.addEventListener("click", () => resolveApproval(a.approval_id, true));
+        const rejectBtn = document.createElement("button");
+        rejectBtn.className = "danger";
+        rejectBtn.textContent = "拒绝并反馈";
+        rejectBtn.addEventListener("click", () => resolveApproval(a.approval_id, false));
+        row.appendChild(okBtn);
+        row.appendChild(rejectBtn);
+        card.appendChild(header);
+        card.appendChild(pre);
+        card.appendChild(row);
+        el.appendChild(card);
+      }
     }
 
     async function resolveApproval(id, approved) {
@@ -1516,27 +1703,51 @@ WEB_UI_HTML = """<!doctype html>
 
     function renderExportedFiles(files) {
       const el = document.getElementById("exportedFiles");
+      el.innerHTML = "";
       if (!files.length) {
-        el.innerHTML = '<div style="font-size:12px;color:var(--muted);">暂无导出文件</div>';
+        const empty = document.createElement("div");
+        empty.style.cssText = "font-size:12px;color:var(--muted);";
+        empty.textContent = "暂无导出文件";
+        el.appendChild(empty);
         return;
       }
-      el.innerHTML = files.map(f => `
-        <div class="file-chip">
-          <span title="${escapeHtml(f.updated)}">${escapeHtml(f.filename)} (${Math.max(1, Math.round(f.bytes/1024))}KB)</span>
-          <a href="${escapeHtml(f.download_url)}" download="${escapeHtml(f.filename)}" style="color:var(--accent);text-decoration:none;font-weight:600;">下载</a>
-        </div>
-      `).join("");
+      for (const f of files) {
+        const chip = document.createElement("div");
+        chip.className = "file-chip";
+        const span = document.createElement("span");
+        span.title = String(f.updated || "");
+        span.textContent = `${f.filename} (${Math.max(1, Math.round(f.bytes / 1024))}KB)`;
+        chip.appendChild(span);
+        const url = String(f.download_url || "");
+        if (url.startsWith("/api/exports/download/")) {
+          const link = document.createElement("a");
+          link.href = url;
+          link.setAttribute("download", String(f.filename || ""));
+          link.style.cssText = "color:var(--accent);text-decoration:none;font-weight:600;";
+          link.textContent = "下载";
+          chip.appendChild(link);
+        }
+        el.appendChild(chip);
+      }
     }
 
     function renderUploadedFiles(files) {
       const el = document.getElementById("uploadedFiles");
-      if (!files.length) { el.innerHTML = ""; return; }
-      el.innerHTML = files.map(f => `
-        <div class="file-chip">
-          <span title="${escapeHtml(f.path)}">${escapeHtml(f.filename)} (${Math.max(1, Math.round(f.bytes/1024))}KB)</span>
-          <button onclick="removeUploadedFile('${escapeHtml(f.id)}')">×</button>
-        </div>
-      `).join("");
+      el.innerHTML = "";
+      if (!files.length) return;
+      for (const f of files) {
+        const chip = document.createElement("div");
+        chip.className = "file-chip";
+        const span = document.createElement("span");
+        span.title = String(f.path || "");
+        span.textContent = `${f.filename} (${Math.max(1, Math.round(f.bytes / 1024))}KB)`;
+        const btn = document.createElement("button");
+        btn.textContent = "×";
+        btn.addEventListener("click", () => removeUploadedFile(f.id));
+        chip.appendChild(span);
+        chip.appendChild(btn);
+        el.appendChild(chip);
+      }
     }
 
     async function uploadFiles(fileList) {
@@ -1611,7 +1822,12 @@ WEB_UI_HTML = """<!doctype html>
         const data = await res.json();
         const dl = document.getElementById("modelSuggestions");
         const list = data.models || [];
-        dl.innerHTML = list.map(m => `<option value="${escapeHtml(m)}"></option>`).join("");
+        dl.innerHTML = "";
+        for (const m of list) {
+          const opt = document.createElement("option");
+          opt.value = String(m || "");
+          dl.appendChild(opt);
+        }
         hint.textContent = list.length ? `已拉取 ${list.length} 个模型，点击上方输入框下拉即可选择。` : `未获取到模型：${data.error || "请先保存 API Key"}`;
       } catch (e) {
         hint.textContent = "拉取失败：" + e;
@@ -1619,7 +1835,12 @@ WEB_UI_HTML = """<!doctype html>
     }
 
     function escapeHtml(s) {
-      return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+      return String(s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
 

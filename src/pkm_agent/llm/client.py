@@ -19,10 +19,11 @@ from typing import Any, Callable, Protocol
 import urllib.error
 import urllib.request
 
+from pkm_agent import __version__
 from pkm_agent.models import LLMResponse, ToolCall, ToolSpec
 
 
-CLIENT_USER_AGENT = "pkm-agent/0.7.1"
+CLIENT_USER_AGENT = f"pkm-agent/{__version__}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,15 +215,41 @@ class OpenAICompatLLMClient:
     def parse_raw_response(raw_body: str) -> LLMResponse:
         # DeepSeek non-streaming endpoints may prepend keep-alive blank lines while queued
         cleaned = raw_body.strip()
-        data = json.loads(cleaned)
-        choice = data["choices"][0]["message"]
+        if not cleaned:
+            raise RuntimeError("LLM returned an empty response body.")
+        try:
+            data = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"LLM returned invalid JSON: {exc}: {cleaned[:300]}") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(f"LLM returned unexpected JSON type: {type(data).__name__}")
+        if data.get("error"):
+            raise RuntimeError(f"LLM API error payload: {data['error']}")
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get("message"), dict):
+            raise RuntimeError(f"LLM response missing valid choices[0].message: {cleaned[:300]}")
+        choice = choices[0]["message"]
         usage = data.get("usage") or {}
 
         parsed_calls: list[ToolCall] = []
         for tc in choice.get("tool_calls") or []:
-            raw_args = tc["function"].get("arguments", "{}")
-            args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-            parsed_calls.append(ToolCall(id=tc["id"], name=tc["function"]["name"], arguments=args))
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments", "{}")
+            if isinstance(raw_args, str):
+                stripped_args = raw_args.strip()
+                if not stripped_args:
+                    args: dict[str, Any] = {}
+                else:
+                    try:
+                        decoded = json.loads(stripped_args)
+                        args = decoded if isinstance(decoded, dict) else {"_raw_arguments": raw_args}
+                    except json.JSONDecodeError:
+                        args = {"_raw_arguments": raw_args}
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                args = {"_raw_arguments": str(raw_args)}
+            parsed_calls.append(ToolCall(id=str(tc.get("id") or ""), name=str(fn.get("name") or ""), arguments=args))
 
         cache_hits = int(
             usage.get("prompt_cache_hit_tokens")

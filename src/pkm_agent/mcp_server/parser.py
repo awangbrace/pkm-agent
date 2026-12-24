@@ -95,13 +95,29 @@ def _parse_text(path: Path) -> ParsedDocument:
     )
 
 
+_MAX_XML_MEMBER_BYTES = 20 * 1024 * 1024  # 20 MiB per XML member
+_MAX_TOTAL_PPTX_XML_BYTES = 50 * 1024 * 1024  # 50 MiB total across slides
+
+
+def _read_zip_member_limited(zf: zipfile.ZipFile, member_name: str, max_bytes: int = _MAX_XML_MEMBER_BYTES) -> bytes:
+    """Read a ZIP member enforcing an uncompressed byte limit to guard against zip bombs."""
+    info = zf.getinfo(member_name)
+    if info.file_size > max_bytes:
+        raise ValueError(f"XML member '{member_name}' exceeds {max_bytes} byte limit ({info.file_size} bytes)")
+    with zf.open(info, "r") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"XML member '{member_name}' decompressed beyond {max_bytes} byte limit")
+    return data
+
+
 def _parse_docx_stdlib(path: Path) -> ParsedDocument:
     """Zero-dependency OOXML fallback for .docx using zipfile + ElementTree."""
     ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
     lines: list[str] = []
     title = path.stem
     with zipfile.ZipFile(path, "r") as zf:
-        xml_bytes = zf.read("word/document.xml")
+        xml_bytes = _read_zip_member_limited(zf, "word/document.xml")
     root = ET.fromstring(xml_bytes)
     body_el = root.find("w:body", ns)
     if body_el is not None:
@@ -225,8 +241,14 @@ def _parse_pptx_stdlib(path: Path) -> ParsedDocument:
             [n for n in zf.namelist() if re.match(r"^ppt/slides/slide\d+\.xml$", n)],
             key=_slide_sort_key,
         )
+        total_bytes = 0
         for idx, sname in enumerate(slide_names, start=1):
-            root = ET.fromstring(zf.read(sname))
+            remaining = _MAX_TOTAL_PPTX_XML_BYTES - total_bytes
+            if remaining <= 0:
+                raise ValueError(f"PPTX XML content exceeds {_MAX_TOTAL_PPTX_XML_BYTES} byte limit")
+            xml_bytes = _read_zip_member_limited(zf, sname, max_bytes=min(_MAX_XML_MEMBER_BYTES, remaining))
+            total_bytes += len(xml_bytes)
+            root = ET.fromstring(xml_bytes)
             texts = [t.text.strip() for t in root.findall(".//a:t", ns) if t.text and t.text.strip()]
             if not texts:
                 continue

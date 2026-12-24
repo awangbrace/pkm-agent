@@ -19,7 +19,7 @@
   - **文件拖拽上传与即时索引**（`POST /api/upload`，支持 `multipart/form-data` 与 JSON base64，25 MB 限额，支持随时移除并刷新索引）。
   - **导出成品列表与一键下载**（`GET /api/exports` + `GET /api/exports/download/<filename>`，RFC 5987 中文文件名兼容与路径穿越防护，任务完成后通过 SSE 自动刷新）。
   - 可视化树状分叉与实时 HITL 审批卡片。
-- **飞书云文档 7 工具双向 MCP + 免公网 IP 长连接机器人**：支持读取、递归扫描目录树、同步入库、创建云文档（支持代码块与有序列表）、建目录、带 JSONL 事务日志的安全移动与容错逆序回滚（严禁删除接口）；机器人默认采用 `lark-oapi` WebSocket 长连接，支持飞书内 `/approve <id>`、`/reject <id> 原因`、`/new`、`/status`。
+- **飞书云文档 11 工具双向 MCP + 免公网 IP 长连接机器人**：支持读取、递归扫描目录树、列出知识库空间、搜索文档、同步入库、创建云文档（支持代码块与有序列表）、追加内容、重命名节点、建目录、带 JSONL 事务日志的安全移动与容错逆序回滚（严禁删除接口）；机器人默认采用 `lark-oapi` WebSocket 长连接，支持飞书内 `/approve <id>`、`/reject <id> 原因`、`/new`、`/status`。
 - **渐进式 `SKILL.md` + 斜杠命令 + 离线评测**：按需通过 `load_skill` 加载 `skills/*/SKILL.md`；支持 `/curate`、`/brief`、`/feishu-tidy` 斜杠模板展开；内置 `evals/runner.py` 与 9 条黄金评测集（覆盖 Markdown/DOCX/PDF 检索、拒答防幻觉、技能加载与 `export_document` 导出校验）。
 
 ## 快速开始

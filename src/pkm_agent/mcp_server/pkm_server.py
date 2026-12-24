@@ -15,11 +15,12 @@ import subprocess
 import sys
 from typing import Any
 
-from pkm_agent.mcp_server.exporter import export_document as _export_document
+from pkm_agent import __version__
+from pkm_agent.mcp_server.exporter import default_templates_dir, export_document as _export_document
 from pkm_agent.mcp_server.indexer import VaultIndexer
 
 
-SERVER_INFO = {"name": "pkm-document-server", "version": "0.5.0"}
+SERVER_INFO = {"name": "pkm-document-server", "version": __version__}
 PROTOCOL_VERSION = "2024-11-05"
 PROTECTED_BRANCHES = {"main", "master"}
 BRANCH_NAME_RE = re.compile(r"^[a-zA-Z0-9._/-]{3,80}$")
@@ -266,7 +267,17 @@ def handle_tool_call(indexer: VaultIndexer, name: str, args: dict[str, Any]) -> 
                 content = indexer.read_note(source_rel_path)
             if not content:
                 return "Missing content (provide either content or source_rel_path)", True
-            template_path = Path(template_raw).resolve() if template_raw else None
+            template_path: Path | None = None
+            if template_raw:
+                cand_tpl = Path(template_raw).expanduser().resolve()
+                allowed_roots = [indexer.workspace_root.resolve(), default_templates_dir().resolve()]
+                if indexer.vault_root is not None:
+                    allowed_roots.append(indexer.vault_root.resolve())
+                if not any(cand_tpl.is_relative_to(r) for r in allowed_roots):
+                    raise PermissionError(f"template_path is outside allowed directories: {template_raw}")
+                if cand_tpl.suffix.lower() not in {".docx", ".pptx"}:
+                    raise PermissionError(f"Unsupported template extension: {cand_tpl.suffix}")
+                template_path = cand_tpl
             return _export_document(
                 workspace_root=indexer.workspace_root,
                 filename=filename,

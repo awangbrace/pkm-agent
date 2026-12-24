@@ -1,3 +1,3 @@
-"""Lightweight personal knowledge base Agent (Stage 2)."""
+"""Source-agnostic personal knowledge base Agent (pkm-agent)."""
 
-__version__ = "0.2.0"
+__version__ = "0.7.1"

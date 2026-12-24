@@ -7,7 +7,11 @@ import json
 import os
 from typing import Any
 
+from pkm_agent import __version__
 from pkm_agent.models import ToolResult, ToolSpec
+
+
+_MCP_STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB
 
 
 class _StdioMCPConnection:
@@ -17,7 +21,7 @@ class _StdioMCPConnection:
         self._next_id = 1
         self._lock = asyncio.Lock()
 
-    async def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def request(self, method: str, params: dict[str, Any] | None = None, timeout: float = 30.0) -> dict[str, Any]:
         assert self.proc.stdin is not None and self.proc.stdout is not None
         async with self._lock:
             req_id = self._next_id
@@ -26,22 +30,30 @@ class _StdioMCPConnection:
             self.proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
             await self.proc.stdin.drain()
 
-            raw = await asyncio.wait_for(self.proc.stdout.readline(), timeout=30.0)
-            if not raw:
-                stderr_out = ""
-                if self.proc.stderr:
-                    stderr_out = (await self.proc.stderr.read()).decode("utf-8", errors="replace")
-                raise ConnectionError(f"MCP server '{self.name}' closed stdout. stderr={stderr_out}")
-            resp = json.loads(raw.decode("utf-8"))
-            if "error" in resp:
-                raise RuntimeError(f"MCP error {resp['error']}")
-            return resp.get("result", {})
+            deadline = asyncio.get_running_loop().time() + timeout
+            while True:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError(f"Timed out waiting for MCP response id={req_id} from '{self.name}'")
+                raw = await asyncio.wait_for(self.proc.stdout.readline(), timeout=remaining)
+                if not raw:
+                    stderr_out = ""
+                    if self.proc.stderr:
+                        stderr_out = (await self.proc.stderr.read()).decode("utf-8", errors="replace")
+                    raise ConnectionError(f"MCP server '{self.name}' closed stdout. stderr={stderr_out}")
+                resp = json.loads(raw.decode("utf-8"))
+                if resp.get("id") != req_id:
+                    continue
+                if "error" in resp:
+                    raise RuntimeError(f"MCP error {resp['error']}")
+                return resp.get("result", {})
 
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         assert self.proc.stdin is not None
-        payload = {"jsonrpc": "2.0", "method": method, "params": params or {}}
-        self.proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-        await self.proc.stdin.drain()
+        async with self._lock:
+            payload = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+            self.proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+            await self.proc.stdin.drain()
 
     async def close(self) -> None:
         if self.proc.returncode is None:
@@ -80,6 +92,7 @@ class MCPClientManager:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=merged_env,
+            limit=_MCP_STREAM_LIMIT,
         )
         conn = _StdioMCPConnection(name, proc)
         await conn.request(
@@ -87,7 +100,7 @@ class MCPClientManager:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "pkm-agent", "version": "0.3.0"},
+                "clientInfo": {"name": "pkm-agent", "version": __version__},
             },
         )
         await conn.notify("notifications/initialized")

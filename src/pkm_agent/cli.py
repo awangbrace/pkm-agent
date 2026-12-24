@@ -121,14 +121,18 @@ async def _run_cli(args: argparse.Namespace) -> int:
             print(f"[pkm-agent] Loaded skills catalog: {[s.name for s in skill_loader.list_skills()]}")
 
         if args.demo:
-            llm = DemoMockLLMClient()
+            llm = create_llm_client(provider="demo")
         else:
-            llm = OpenAICompatLLMClient(
+            llm = create_llm_client(
                 provider=args.provider,
                 model=args.model,
                 thinking=not args.no_thinking,
             )
-            print(f"[pkm-agent] LLM: {llm.provider} / {llm.model} (thinking={llm.thinking})")
+            print(
+                f"[pkm-agent] LLM: {getattr(llm, 'provider', args.provider)} / "
+                f"{getattr(llm, 'model', args.model)} "
+                f"(thinking={getattr(llm, 'thinking', not args.no_thinking)})"
+            )
 
         handler = AutoApprovalHandler(approve=True) if args.auto_approve else CLIApprovalHandler()
         guardrails = HITLInterceptor(handler=handler, auto_approve_low_write=args.auto_approve_drafts)
