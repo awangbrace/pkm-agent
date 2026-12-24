@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import binascii
 import contextvars
 from email.parser import BytesParser
 from email.policy import default as email_policy
@@ -48,6 +49,19 @@ from pkm_agent.mcp_server.parser import SUPPORTED_EXTENSIONS
 from pkm_agent.tools.mcp_client import MCPClientManager
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+_MAX_HEADERS = 100
+_MAX_HEADER_LINE_BYTES = 8192
+
+
+class _BadRequestError(Exception):
+    """Raised when an HTTP request payload violates validation rules."""
+
+
+def _parse_json_object(raw_body: bytes) -> dict[str, Any]:
+    parsed = json.loads(raw_body.decode("utf-8") or "{}")
+    if not isinstance(parsed, dict):
+        raise _BadRequestError("Request body must be a JSON object")
+    return parsed
 
 
 SECRET_FIELDS = {
@@ -772,10 +786,18 @@ class PKMWebApp:
             path = parsed_url.path
 
             headers: dict[str, str] = {}
+            header_count = 0
             while True:
                 hline = await asyncio.wait_for(reader.readline(), timeout=10.0)
+                if len(hline) > _MAX_HEADER_LINE_BYTES:
+                    await self._send_json(writer, 431, {"error": "Request header fields too large"})
+                    return
                 if not hline or hline in (b"\r\n", b"\n"):
                     break
+                header_count += 1
+                if header_count > _MAX_HEADERS:
+                    await self._send_json(writer, 431, {"error": "Request header fields too large"})
+                    return
                 if b":" in hline:
                     k, v = hline.decode("latin-1").split(":", 1)
                     headers[k.strip().lower()] = v.strip()
@@ -805,9 +827,10 @@ class PKMWebApp:
                 return
 
             await self._route_request(method, path, raw_body, writer, headers, query_string=parsed_url.query)
-        except json.JSONDecodeError as exc:
+        except (_BadRequestError, json.JSONDecodeError) as exc:
             try:
-                await self._send_json(writer, 400, {"error": f"Invalid JSON body: {exc}"})
+                msg = str(exc) if isinstance(exc, _BadRequestError) else f"Invalid JSON body: {exc}"
+                await self._send_json(writer, 400, {"error": msg})
             except Exception:
                 pass
         except Exception as exc:
@@ -836,7 +859,7 @@ class PKMWebApp:
             return
 
         if method == "POST" and path == "/api/auth/login":
-            payload = json.loads(raw_body.decode("utf-8") or "{}")
+            payload = _parse_json_object(raw_body)
             cand = str(payload.get("token") or "").strip()
             if not self.auth_token or hmac.compare_digest(cand, self.auth_token):
                 cookie_val = urllib.parse.quote(self.auth_token, safe="")
@@ -900,7 +923,7 @@ class PKMWebApp:
             saved_base = str(cfg.get("base_url") or "").strip()
             burl = ((q.get("base_url") or [saved_base if norm_prov == saved_prov else ""])[0] or "").strip()
 
-            api_key_to_use = str(cfg.get("api_key") or "")
+            api_key_to_use = str(cfg.get("api_key") or "") if norm_prov == saved_prov else ""
             if burl:
                 parsed_burl = urllib.parse.urlsplit(burl)
                 if parsed_burl.scheme.lower() not in {"http", "https"} or not parsed_burl.netloc:
@@ -950,7 +973,7 @@ class PKMWebApp:
             return
 
         if method == "POST" and path == "/api/config":
-            patch = json.loads(raw_body.decode("utf-8") or "{}")
+            patch = _parse_json_object(raw_body)
             updated = self.config_store.update(patch)
             if "vault_dir" in patch or "source_files" in patch:
                 await self._sync_pkm_server()
@@ -1000,15 +1023,19 @@ class PKMWebApp:
 
         if method == "POST" and path.startswith("/api/sessions/") and path.endswith("/fork"):
             sid = urllib.parse.unquote(path[len("/api/sessions/") : -len("/fork")]).strip("/")
-            body = json.loads(raw_body.decode("utf-8") or "{}")
+            body = _parse_json_object(raw_body)
             node_id = body.get("node_id")
             tree = self._load_session(sid)
-            tree.fork(node_id)
+            try:
+                tree.fork(node_id)
+            except KeyError:
+                await self._send_json(writer, 404, {"error": f"Session node not found: {node_id}"})
+                return
             await self._send_json(writer, 200, {"status": "forked", "session_id": sid, "head_id": tree.head_id})
             return
 
         if method == "POST" and path == "/api/chat":
-            body = json.loads(raw_body.decode("utf-8") or "{}")
+            body = _parse_json_object(raw_body)
             query = str(body.get("query") or "").strip()
             session_id = str(body.get("session_id") or "").strip() or datetime.now().strftime("web_%Y%m%d_%H%M%S")
             if not query:
@@ -1063,18 +1090,28 @@ class PKMWebApp:
             if ctype.lower().startswith("multipart/form-data"):
                 session_id, file_blobs = self._parse_multipart_files(ctype, raw_body)
             else:
-                payload = json.loads(raw_body.decode("utf-8") or "{}")
+                payload = _parse_json_object(raw_body)
                 session_id = str(payload.get("session_id") or "default")
                 if "files" in payload and isinstance(payload["files"], list):
                     for item in payload["files"]:
+                        if not isinstance(item, dict):
+                            raise _BadRequestError("Each entry in 'files' must be a JSON object")
                         fname = str(item.get("filename") or "")
                         b64 = str(item.get("content_base64") or "")
                         if fname:
-                            file_blobs.append((fname, base64.b64decode(b64)))
+                            try:
+                                blob = base64.b64decode(b64, validate=True)
+                            except (ValueError, binascii.Error) as exc:
+                                raise _BadRequestError(f"Invalid base64 content for '{fname}'") from exc
+                            file_blobs.append((fname, blob))
                 elif payload.get("filename"):
-                    file_blobs.append(
-                        (str(payload["filename"]), base64.b64decode(str(payload.get("content_base64") or "")))
-                    )
+                    fname = str(payload["filename"])
+                    b64 = str(payload.get("content_base64") or "")
+                    try:
+                        blob = base64.b64decode(b64, validate=True)
+                    except (ValueError, binascii.Error) as exc:
+                        raise _BadRequestError(f"Invalid base64 content for '{fname}'") from exc
+                    file_blobs.append((fname, blob))
             if not file_blobs:
                 await self._send_json(writer, 400, {"error": "No files received"})
                 return
@@ -1093,7 +1130,7 @@ class PKMWebApp:
             return
 
         if method == "POST" and path == "/api/uploads/remove":
-            payload = json.loads(raw_body.decode("utf-8") or "{}")
+            payload = _parse_json_object(raw_body)
             rel_id = str(payload.get("id") or "").strip()
             uploads_root = (self._effective_workspace_dir() / "uploads").resolve()
             target = (uploads_root / rel_id).resolve()
@@ -1111,7 +1148,7 @@ class PKMWebApp:
 
         if method == "POST" and path.startswith("/api/approvals/"):
             approval_id = urllib.parse.unquote(path[len("/api/approvals/") :]).strip("/")
-            body = json.loads(raw_body.decode("utf-8") or "{}")
+            body = _parse_json_object(raw_body)
             ok = self.approval_handler.resolve(
                 approval_id=approval_id,
                 approved=bool(body.get("approved", False)),
@@ -1132,7 +1169,7 @@ class PKMWebApp:
             return
 
         if method == "POST" and path == "/api/feishu/quick-setup":
-            payload = json.loads(raw_body.decode("utf-8") or "{}")
+            payload = _parse_json_object(raw_body)
             raw_cfg = self.config_store.get_raw()
             app_id = str(payload.get("app_id") or raw_cfg.get("feishu_app_id") or "").strip()
             app_secret = str(payload.get("app_secret") or raw_cfg.get("feishu_app_secret") or "").strip()
@@ -1185,7 +1222,7 @@ class PKMWebApp:
             return
 
         if method == "POST" and path == "/api/feishu/events":
-            payload = json.loads(raw_body.decode("utf-8") or "{}")
+            payload = _parse_json_object(raw_body)
             expected_vtoken = str(self.config_store.get_raw().get("feishu_verification_token") or "").strip()
             if (
                 self.auth_token

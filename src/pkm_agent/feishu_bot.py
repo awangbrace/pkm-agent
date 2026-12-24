@@ -605,6 +605,7 @@ class FeishuLongConnectionRunner:
         self._thread: threading.Thread | None = None
         self._ws_client: Any = None
         self._ws_loop: asyncio.AbstractEventLoop | None = None
+        self._connect_timer: threading.Timer | None = None
         self._generation: int = 0
         self._active_creds: tuple[str, str] | None = None
         self.status: str = "stopped"
@@ -634,9 +635,15 @@ class FeishuLongConnectionRunner:
         self._generation += 1
         gen = self._generation
 
+        def _mark_connected() -> None:
+            if gen == self._generation and self.status == "starting":
+                self.status = "connected"
+                self.detail = f"长连接运行中 (app_id={app_id[:8]}...)"
+
         def _on_p2_message(data: Any) -> None:
             if gen != self._generation:
                 return
+            _mark_connected()
             parsed = extract_p2_message(data)
             if not parsed:
                 return
@@ -655,6 +662,7 @@ class FeishuLongConnectionRunner:
         def _on_p2_card_action(data: Any) -> Any:
             if gen != self._generation:
                 return {"toast": {"type": "info", "content": "连接已切换，请重试"}}
+            _mark_connected()
             ev = getattr(data, "event", None)
             act = getattr(ev, "action", None)
             val = getattr(act, "value", None) or {}
@@ -688,12 +696,18 @@ class FeishuLongConnectionRunner:
         def _run_ws() -> None:
             ws_loop = asyncio.new_event_loop()
             asyncio.set_event_loop(ws_loop)
+            timer: threading.Timer | None = None
             if gen == self._generation:
                 self._ws_loop = ws_loop
                 self.status = "starting"
                 self.detail = f"正在建立飞书长连接 (app_id={app_id[:8]}...)"
             try:
                 if gen == self._generation:
+                    ws_loop.call_later(0.25, _mark_connected)
+                    timer = threading.Timer(0.5, _mark_connected)
+                    timer.daemon = True
+                    self._connect_timer = timer
+                    timer.start()
                     ws_client.start()
                     if gen == self._generation:
                         self.status = "stopped"
@@ -703,6 +717,10 @@ class FeishuLongConnectionRunner:
                     self.status = "error"
                     self.detail = f"{type(exc).__name__}: {exc}"
             finally:
+                if timer is not None:
+                    timer.cancel()
+                if self._connect_timer is timer:
+                    self._connect_timer = None
                 if self._ws_loop is ws_loop:
                     self._ws_loop = None
                 try:
@@ -719,13 +737,17 @@ class FeishuLongConnectionRunner:
 
     def stop(self) -> None:
         self._generation += 1
+        timer = self._connect_timer
         ws_client = self._ws_client
         ws_loop = self._ws_loop
+        self._connect_timer = None
         self._ws_client = None
         self._ws_loop = None
         self._active_creds = None
         self.status = "stopped"
         self.detail = "飞书长连接未启用"
+        if timer is not None:
+            timer.cancel()
         if ws_client is not None:
             disconnect = getattr(ws_client, "disconnect", None) or getattr(ws_client, "stop", None)
             if callable(disconnect):

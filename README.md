@@ -79,7 +79,7 @@ pkm-agent --vault /path/to/any_folder --session my_session --fork <node_id> --qu
 ### 5. 运行测试与离线黄金集评测
 
 ```bash
-# 运行全部 19 项单元与集成测试
+# 运行全部单元与集成测试
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 # 离线跑通 9 条黄金评测用例（验证引用命中率、多格式解析、导出成功率与技能加载）

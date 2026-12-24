@@ -95,18 +95,23 @@ class MCPClientManager:
             limit=_MCP_STREAM_LIMIT,
         )
         conn = _StdioMCPConnection(name, proc)
-        await conn.request(
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "pkm-agent", "version": __version__},
-            },
-        )
-        await conn.notify("notifications/initialized")
+        try:
+            await conn.request(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pkm-agent", "version": __version__},
+                },
+            )
+            await conn.notify("notifications/initialized")
+            tools_resp = await conn.request("tools/list")
+        except Exception:
+            await conn.close()
+            self._conns.pop(name, None)
+            raise
         self._conns[name] = conn
 
-        tools_resp = await conn.request("tools/list")
         specs: list[ToolSpec] = []
         for item in tools_resp.get("tools", []):
             spec = ToolSpec(

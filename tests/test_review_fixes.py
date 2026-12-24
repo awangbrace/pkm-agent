@@ -402,8 +402,184 @@ class TestReviewFixes(unittest.IsolatedAsyncioTestCase):
                     json.dumps({"header": {"event_type": "im.message.receive_v1"}, "event": {}}).encode("utf-8"),
                 )
                 self.assertEqual(wh_code, 403)
+
+                # JSON array body -> 400 (must be JSON object)
+                arr_code, _ = await asyncio.to_thread(
+                    _raw_post,
+                    "/api/auth/login",
+                    {"Content-Type": "application/json"},
+                    b"[]",
+                )
+                self.assertEqual(arr_code, 400)
+
+                # Invalid base64 upload -> 400
+                b64_code, _ = await asyncio.to_thread(
+                    _raw_post,
+                    "/api/upload",
+                    {"Content-Type": "application/json", "Authorization": "Bearer tok-123"},
+                    json.dumps({"filename": "bad.md", "content_base64": "!!!not-base64!!!"}).encode("utf-8"),
+                )
+                self.assertEqual(b64_code, 400)
+
+                # Fork unknown node_id -> 404
+                fork_code, _ = await asyncio.to_thread(
+                    _raw_post,
+                    "/api/sessions/nonexistent_sess/fork",
+                    {"Content-Type": "application/json", "Authorization": "Bearer tok-123"},
+                    json.dumps({"node_id": "missing_node"}).encode("utf-8"),
+                )
+                self.assertEqual(fork_code, 404)
+
+                # Too many headers -> 431
+                many_hdrs = {f"X-Pad-{i}": "v" for i in range(105)}
+                hdr_code, _ = await asyncio.to_thread(_raw_post, "/api/status", many_hdrs, b"")
+                self.assertEqual(hdr_code, 431)
             finally:
                 await app.shutdown()
+
+    async def test_models_endpoint_does_not_leak_key_across_providers(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            store = WebConfigStore(state)
+            store.update(
+                {
+                    "provider": "deepseek",
+                    "api_key": "sk-deepseek-only-secret",
+                    "base_url": "https://api.deepseek.com",
+                }
+            )
+            app = PKMWebApp(vault_dir=None, state_dir=state, host="127.0.0.1", port=0)
+            host, port = await app.start_server()
+            captured_keys: list[tuple[str, str]] = []
+
+            def _fake_fetch(prov: str, api_key: str = "", base_url: str = "") -> list[str]:
+                captured_keys.append((prov, api_key))
+                return ["m1"]
+
+            try:
+                with mock.patch("pkm_agent.web_ui.fetch_provider_models", side_effect=_fake_fetch):
+                    def _fetch_url(path: str) -> int:
+                        with urllib.request.urlopen(f"http://{host}:{port}{path}", timeout=5) as resp:
+                            return resp.status
+
+                    self.assertEqual(await asyncio.to_thread(_fetch_url, "/api/models?provider=gemini"), 200)
+                    self.assertEqual(await asyncio.to_thread(_fetch_url, "/api/models?provider=deepseek"), 200)
+                self.assertEqual(captured_keys[0], ("gemini", ""))
+                self.assertEqual(captured_keys[1], ("deepseek", "sk-deepseek-only-secret"))
+            finally:
+                await app.shutdown()
+
+    async def test_feishu_ws_transitions_to_connected_and_stops(self) -> None:
+        import types
+        from pkm_agent.feishu_bot import FeishuBotBridge, FeishuLongConnectionRunner
+
+        started_ev = threading.Event()
+        stop_ev = threading.Event()
+
+        class _FakeBuilder:
+            def __init__(self, enc: str, ver: str) -> None:
+                self._cb = None
+
+            def register_p2_im_message_receive_v1(self, cb):
+                self._cb = cb
+                return self
+
+            def build(self):
+                return self._cb
+
+        class _BlockingWSClient:
+            def __init__(self, app_id: str, app_secret: str, event_handler=None, log_level=None) -> None:
+                pass
+
+            def start(self) -> None:
+                started_ev.set()
+                stop_ev.wait(timeout=3.0)
+
+            def disconnect(self) -> None:
+                stop_ev.set()
+
+        fake_lark = types.ModuleType("lark_oapi")
+        fake_lark.EventDispatcherHandler = types.SimpleNamespace(builder=lambda e, v: _FakeBuilder(e, v))
+        fake_lark.LogLevel = types.SimpleNamespace(INFO=2)
+        fake_lark.ws = types.SimpleNamespace(Client=_BlockingWSClient)
+
+        bridge = FeishuBotBridge(
+            run_agent_fn=lambda sid, q: asyncio.sleep(0, result="ok"),
+            resolve_approval_fn=lambda aid, ok, fb: True,
+            status_fn=lambda: "ok",
+            reset_session_fn=lambda sid: "reset",
+            get_config_fn=lambda: {"feishu_bot_enabled": True},
+        )
+        prev = sys.modules.get("lark_oapi")
+        sys.modules["lark_oapi"] = fake_lark
+        try:
+            runner = FeishuLongConnectionRunner(bridge=bridge, main_loop=asyncio.get_running_loop())
+            runner.start("cli_conn_test", "sec_conn_test")
+            self.assertTrue(await asyncio.to_thread(started_ev.wait, 2.0))
+            await asyncio.sleep(0.65)
+            self.assertEqual(runner.status, "connected")
+            runner.stop()
+            self.assertEqual(runner.status, "stopped")
+            self.assertTrue(stop_ev.is_set())
+        finally:
+            stop_ev.set()
+            if prev is None:
+                sys.modules.pop("lark_oapi", None)
+            else:
+                sys.modules["lark_oapi"] = prev
+
+    async def test_mcp_connect_server_cleans_up_on_init_failure(self) -> None:
+        from pkm_agent.tools.mcp_client import MCPClientManager
+
+        mcp = MCPClientManager()
+        with self.assertRaises((ConnectionError, RuntimeError, TimeoutError, ValueError)):
+            await mcp.connect_server(
+                name="broken",
+                command=[sys.executable, "-c", "import sys; sys.stdout.write('{}\\n'); sys.stdout.flush(); sys.exit(1)"],
+            )
+        self.assertNotIn("broken", mcp._conns)
+
+    def test_feishu_wiki_root_move_and_rollback_omit_empty_parent(self) -> None:
+        payloads: list[dict] = []
+
+        class _CaptureClient(FeishuAPIClient):
+            def _http_json(self, method: str, path: str, body=None, token=None):
+                if path.endswith("/move"):
+                    payloads.append(dict(body or {}))
+                    return {"code": 0, "data": {"node": {"node_token": "nd_x"}}}
+                raise AssertionError(f"Unexpected: {method} {path}")
+
+        client = _CaptureClient(user_access_token="u", min_interval_sec=0.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            out1, err1 = feishu_handle_tool_call(
+                client,
+                None,
+                state,
+                "feishu_move_item",
+                {
+                    "plan_id": "plan_wiki_root",
+                    "mode": "wiki",
+                    "space_id": "sp1",
+                    "item_token": "nd_x",
+                    "orig_parent_token": "",
+                    "target_parent_token": "",
+                },
+            )
+            self.assertFalse(err1, out1)
+            self.assertNotIn("target_parent_token", payloads[0])
+
+            out2, err2 = feishu_handle_tool_call(
+                client,
+                None,
+                state,
+                "feishu_rollback_moves",
+                {"plan_id": "plan_wiki_root"},
+            )
+            self.assertFalse(err2, out2)
+            self.assertNotIn("target_parent_token", payloads[1])
 
 
 if __name__ == "__main__":

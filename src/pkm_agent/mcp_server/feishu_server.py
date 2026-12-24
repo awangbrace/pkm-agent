@@ -563,7 +563,9 @@ class FeishuAPIClient:
         if mode == "wiki":
             if not space_id:
                 raise ValueError("space_id is required when mode='wiki'.")
-            body: dict[str, Any] = {"target_parent_token": target_parent_token}
+            body: dict[str, Any] = {}
+            if target_parent_token:
+                body["target_parent_token"] = target_parent_token
             if target_space_id:
                 body["target_space_id"] = target_space_id
             resp = self._http_json(
@@ -837,7 +839,7 @@ def handle_tool_call(
             space_id = str(args.get("space_id", "")).strip()
             target_space_id = str(args.get("target_space_id", "")).strip()
             item_type = str(args.get("item_type", "docx")).strip()
-            if not all([plan_id, mode, item_token, target_parent]) or (mode == "drive" and not orig_parent):
+            if not all([plan_id, mode, item_token]) or (mode == "drive" and not all([orig_parent, target_parent])):
                 return "Missing required move parameters.", True
 
             api_res = client.move_item(
