@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 
+from pkm_agent._packaging import mcp_server_command
 from pkm_agent.llm.client import create_llm_client
 from pkm_agent.memory import MemoryStore
 from pkm_agent.models import AgentConfig
@@ -82,41 +83,39 @@ async def _run_cli(args: argparse.Namespace) -> int:
 
     db_path = (state_dir / "knowledge.db").resolve()
     mcp = MCPClientManager()
-    src_dir = str(Path(__file__).resolve().parents[1])
     try:
-        pkm_cmd = [
-            sys.executable,
-            "-m",
-            "pkm_agent.mcp_server.pkm_server",
+        pkm_args = [
             "--workspace",
             str(workspace_dir),
             "--db",
             str(db_path),
         ]
         if vault_path is not None:
-            pkm_cmd.extend(["--vault", str(vault_path)])
+            pkm_args.extend(["--vault", str(vault_path)])
         if file_paths:
-            pkm_cmd.append("--files")
-            pkm_cmd.extend(str(p) for p in file_paths)
+            pkm_args.append("--files")
+            pkm_args.extend(str(p) for p in file_paths)
+        pkm_cmd, pkm_env = mcp_server_command("pkm", pkm_args)
 
         tools = await mcp.connect_server(
             name="pkm",
             command=pkm_cmd,
-            env={"PYTHONPATH": src_dir},
+            env=pkm_env,
         )
         if feishu_enabled:
-            feishu_tools = await mcp.connect_server(
-                name="feishu",
-                command=[
-                    sys.executable,
-                    "-m",
-                    "pkm_agent.mcp_server.feishu_server",
+            feishu_cmd, feishu_env = mcp_server_command(
+                "feishu",
+                [
                     "--vault",
                     str(workspace_dir),
                     "--state-dir",
                     str(state_dir),
                 ],
-                env={"PYTHONPATH": src_dir},
+            )
+            feishu_tools = await mcp.connect_server(
+                name="feishu",
+                command=feishu_cmd,
+                env=feishu_env,
             )
             tools.extend(feishu_tools)
         mode_desc = []

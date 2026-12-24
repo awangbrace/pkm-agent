@@ -33,7 +33,7 @@ from pkm_agent.web_ui import PKMWebApp, WebConfigStore, _detect_lan_ip
 
 class TestReviewFixes(unittest.IsolatedAsyncioTestCase):
     def test_version_consistency(self) -> None:
-        self.assertEqual(__version__, "0.8.0")
+        self.assertEqual(__version__, "0.8.1")
         pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
         with pyproject_path.open("rb") as fh:
             pyproject_data = tomllib.load(fh)

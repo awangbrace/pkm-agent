@@ -21,6 +21,8 @@ venv/
 env/
 build/
 dist/
+release-assets/
+*.spec
 *.egg-info/
 .pytest_cache/
 .mypy_cache/

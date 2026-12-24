@@ -618,6 +618,9 @@ def serve_stdio(
     workspace_dir: Path | None = None,
     db_path: Path | None = None,
 ) -> None:
+    from pkm_agent._packaging import configure_utf8_stdio
+
+    configure_utf8_stdio()
     effective_db: str | Path = db_path.resolve() if db_path is not None else ":memory:"
     indexer = VaultIndexer(
         vault_root=vault_dir,

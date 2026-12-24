@@ -2,6 +2,17 @@
 
 All notable changes to `pkm-agent` are documented in this file.
 
+## [0.8.1] - 2026-12-24
+
+### Added
+- **跨平台 PC 桌面端可执行程序打包（macOS / Linux / Windows）**：
+  - 新增 `src/pkm_agent/_packaging.py`、`src/pkm_agent/launcher.py` 与 `packaging/entry.py`（并在 `pyproject.toml` 注册 `pkm-agent-app`）：统一调度 `web`、`cli`、`feishu-setup` 与冻结态内部 MCP 子命令 `_mcp-pkm` / `_mcp-feishu`；无参数双击启动自动拉起本地 Web 工作台并打开默认浏览器（`--open-browser`）。
+  - `default_repo_dir()` 与 `default_templates_dir()` 支持优先从 PyInstaller `sys._MEIPASS` 打包目录加载 `skills/`、`prompts/` 与 `templates/`。
+  - 新增 `scripts/build_desktop.py` 与 `.github/workflows/release.yml`：打 `v*` Tag 时自动在 macOS (`arm64`)、Linux (`x64`)、Windows (`x64`) 原生环境构建内置 `.[all]` 全功能依赖的 `--onedir` 压缩包，自动执行二进制冒烟测试（验证版本、内置模板、子进程 `_mcp-pkm` 与持久化 `knowledge.db`），并附 `SHA256SUMS.txt` 发布至 GitHub Release。
+
+### Fixed
+- **Windows 兼容性加固**：`mcp_client.py` 注入 `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8`，`pkm_server.py` 与 `feishu_server.py` 在 `serve_stdio()` 启动时强制 UTF-8 stdio；`web_ui.py` 只读 SQLite 连接改用 `Path.resolve().as_uri()` 兼容 Windows 盘符与含空格路径。
+
 ## [0.8.0] - 2026-12-24
 
 ### Added

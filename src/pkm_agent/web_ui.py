@@ -28,7 +28,9 @@ import sys
 from typing import Any
 import urllib.parse
 import uuid
+import webbrowser
 
+from pkm_agent._packaging import mcp_server_command
 from pkm_agent.cli import SYSTEM_PROMPT
 from pkm_agent.feishu_bot import FeishuBotBridge, FeishuLongConnectionRunner, build_hitl_approval_card
 from pkm_agent.feishu_setup import get_permissions_json, is_lark_oapi_installed, verify_feishu_credentials
@@ -529,7 +531,7 @@ class PKMWebApp:
 
         conn: sqlite3.Connection | None = None
         try:
-            ro_uri = f"file:{urllib.parse.quote(str(db_file))}?mode=ro"
+            ro_uri = f"{db_file.resolve().as_uri()}?mode=ro"
             conn = sqlite3.connect(ro_uri, uri=True)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=5000;")
@@ -589,26 +591,23 @@ class PKMWebApp:
 
     async def _sync_pkm_server(self) -> None:
         async with self._sync_lock:
-            src_dir = str(Path(__file__).resolve().parents[1])
             ws = self._effective_workspace_dir()
             vault = self._effective_vault_dir()
             files = self._effective_source_files()
             db_path = self._knowledge_db_path()
-            cmd = [
-                sys.executable,
-                "-m",
-                "pkm_agent.mcp_server.pkm_server",
+            pkm_args = [
                 "--workspace",
                 str(ws),
                 "--db",
                 str(db_path),
             ]
             if vault is not None:
-                cmd.extend(["--vault", str(vault)])
+                pkm_args.extend(["--vault", str(vault)])
             if files:
-                cmd.append("--files")
-                cmd.extend(str(f) for f in files)
-            await self.mcp.connect_server(name="pkm", command=cmd, env={"PYTHONPATH": src_dir})
+                pkm_args.append("--files")
+                pkm_args.extend(str(f) for f in files)
+            cmd, cmd_env = mcp_server_command("pkm", pkm_args)
+            await self.mcp.connect_server(name="pkm", command=cmd, env=cmd_env)
 
     async def startup(self) -> None:
         loop = asyncio.get_running_loop()
@@ -633,24 +632,24 @@ class PKMWebApp:
     async def _sync_feishu_services(self) -> None:
         cfg = self.config_store.get_raw()
         if cfg.get("feishu_enabled"):
-            src_dir = str(Path(__file__).resolve().parents[1])
+            feishu_cmd, base_env = mcp_server_command(
+                "feishu",
+                [
+                    "--vault",
+                    str(self._effective_workspace_dir()),
+                    "--state-dir",
+                    str(self.state_dir),
+                ],
+            )
             feishu_env = {
-                "PYTHONPATH": src_dir,
+                **base_env,
                 "FEISHU_APP_ID": cfg.get("feishu_app_id", ""),
                 "FEISHU_APP_SECRET": cfg.get("feishu_app_secret", ""),
                 "FEISHU_USER_ACCESS_TOKEN": cfg.get("feishu_user_access_token", ""),
             }
             await self.mcp.connect_server(
                 name="feishu",
-                command=[
-                    sys.executable,
-                    "-m",
-                    "pkm_agent.mcp_server.feishu_server",
-                    "--vault",
-                    str(self._effective_workspace_dir()),
-                    "--state-dir",
-                    str(self.state_dir),
-                ],
+                command=feishu_cmd,
                 env=feishu_env,
             )
         else:
@@ -2228,6 +2227,11 @@ async def _serve_forever(args: argparse.Namespace) -> None:
             print(f"[pkm-agent-web] LAN Web UI:   http://{lan_ip}:{port}", flush=True)
     print(f"[pkm-agent-web] Auth Token:   {'enabled' if auth_token else 'disabled'}", flush=True)
     print(f"[pkm-agent-web] Feishu Long-Connection: {ws['status']} {ws['detail']}", flush=True)
+    if getattr(args, "open_browser", False):
+        try:
+            webbrowser.open(f"http://127.0.0.1:{port}")
+        except Exception:
+            pass
     try:
         await asyncio.Event().wait()
     finally:
@@ -2243,6 +2247,7 @@ def main() -> None:
     parser.add_argument("--lan", action="store_true", help="快捷开启局域网监听（等价于 --host 0.0.0.0，建议配合 --auth-token）")
     parser.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
     parser.add_argument("--auth-token", default="", help="可选：启用访问令牌鉴权（也可通过环境变量 PKM_WEB_AUTH_TOKEN 配置）")
+    parser.add_argument("--open-browser", action="store_true", help="启动后自动用默认浏览器打开工作台")
     args = parser.parse_args()
     try:
         asyncio.run(_serve_forever(args))

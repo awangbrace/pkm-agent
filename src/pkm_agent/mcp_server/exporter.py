@@ -102,12 +102,22 @@ def _inline_to_reportlab(text: str) -> str:
 
 
 def default_templates_dir() -> Path:
-    """Locate bundled `templates/` directory (repo root, sys.prefix share dir, or cwd fallback)."""
-    candidates = [
-        Path(__file__).resolve().parents[3] / "templates",
-        Path(sys.prefix) / "share" / "pkm-agent" / "templates",
-        Path("templates").resolve(),
-    ]
+    """Locate bundled `templates/` directory (frozen bundle, repo root, sys.prefix share dir, or cwd fallback)."""
+    from pkm_agent._packaging import frozen_bundle_dir, is_frozen
+
+    candidates: list[Path] = []
+    bundle_dir = frozen_bundle_dir()
+    if bundle_dir is not None:
+        candidates.append(bundle_dir / "templates")
+    if is_frozen():
+        candidates.append(Path(sys.executable).resolve().parent / "templates")
+    candidates.extend(
+        [
+            Path(__file__).resolve().parents[3] / "templates",
+            Path(sys.prefix) / "share" / "pkm-agent" / "templates",
+            Path("templates").resolve(),
+        ]
+    )
     for candidate in candidates:
         if candidate.is_dir():
             return candidate

@@ -1,4 +1,4 @@
-# pkm-agent (v0.8.0)
+# pkm-agent (v0.8.1)
 
 轻量级、纯 Python 3.11+ 标准库（核心零外部依赖）的**数据源无关**个人知识库通用 Agent。不绑定 WizNote，支持任意本地文件夹、零散文件列表、浏览器拖拽上传或纯飞书云文档模式，完整跑通 **多源多格式解析 → Agent Loop → Context Engineering → MCP 工具沙箱 → 树状 JSONL 会话 → HITL 安全护栏 → 本地 Web 工作台（热配置 / 拖拽上传 / 成品下载）→ 飞书长连接机器人 → 渐进式 `SKILL.md` → 离线黄金集评测 → 多格式文档导出**。
 
@@ -26,6 +26,16 @@
 - **渐进式 `SKILL.md` + 斜杠命令 + 离线评测**：按需通过 `load_skill` 加载 `skills/*/SKILL.md`；支持 `/curate`、`/brief`、`/feishu-tidy` 斜杠模板展开；内置 `evals/runner.py` 与 9 条黄金评测集（覆盖 Markdown/DOCX/PDF 检索、拒答防幻觉、技能加载与 `export_document` 导出校验）。
 
 ## 快速开始
+
+### 0. PC 桌面可执行程序（免装 Python）
+
+前往 [GitHub Releases](https://github.com/awangbrace/pkm-agent/releases) 下载对应平台压缩包（内置 `.[all]` 全功能依赖与默认模板，`--onedir` 极速启动）：
+
+- **macOS (Apple Silicon)**：`pkm-agent-v0.8.1-macos-arm64.tar.gz` — 解压后运行 `./pkm-agent/pkm-agent`（如遇 Gatekeeper 提示，先执行 `xattr -dr com.apple.quarantine ./pkm-agent`）
+- **Linux (x64)**：`pkm-agent-v0.8.1-linux-x64.tar.gz` — 解压后运行 `./pkm-agent/pkm-agent`
+- **Windows (x64)**：`pkm-agent-v0.8.1-windows-x64.zip` — 解压后双击 `pkm-agent\pkm-agent.exe`（若遇 SmartScreen 提示，点「更多信息 → 仍要运行」）
+
+无参数启动会自动打开本地 Web 工作台；也可使用子命令 `pkm-agent web`、`pkm-agent cli --vault ./notes --query "..."`、`pkm-agent feishu-setup`。
 
 ### 1. 安装与可选依赖
 

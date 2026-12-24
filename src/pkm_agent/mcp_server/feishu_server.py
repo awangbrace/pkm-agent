@@ -942,6 +942,9 @@ def send_json(payload: dict[str, Any]) -> None:
 
 
 def serve_stdio(vault_dir: Path | None, state_dir: Path) -> None:
+    from pkm_agent._packaging import configure_utf8_stdio
+
+    configure_utf8_stdio()
     client = FeishuAPIClient()
     print("[feishu-server] Ready on stdio", file=sys.stderr, flush=True)
     for raw_line in sys.stdin:

@@ -85,7 +85,7 @@ class MCPClientManager:
     ) -> list[ToolSpec]:
         if name in self._conns:
             await self.disconnect_server(name)
-        merged_env = {**os.environ, **(env or {})}
+        merged_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", **(env or {})}
         proc = await asyncio.create_subprocess_exec(
             *command,
             stdin=asyncio.subprocess.PIPE,

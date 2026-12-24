@@ -81,10 +81,12 @@ updated: 2026-12-23
 
 ```text
 pkm-agent/
-├── pyproject.toml                  # [已实现] v0.8.0，纯标准库零依赖（可选 extra: docs / feishu-ws / all）
-├── README.md                       # [已实现] 快速启动、Web/飞书接入与评测指南
+├── pyproject.toml                  # [已实现] v0.8.1，纯标准库零依赖（可选 extra: docs / feishu-ws / all）
+├── README.md                       # [已实现] 快速启动、桌面版下载、Web/飞书接入与评测指南
+├── packaging/entry.py              # [已实现] PyInstaller 桌面端统一入口
+├── scripts/build_desktop.py        # [已实现] 跨平台 --onedir 打包与真机冒烟测试脚本
 ├── docs/
-│   ├── ARCHITECTURE.md             # [已实现] 本设计文档（v0.8.0：含 Phase 1/2 持久化知识库）
+│   ├── ARCHITECTURE.md             # [已实现] 本设计文档（v0.8.1：含 Phase 1/2 持久化知识库与桌面端打包）
 │   └── DEPLOY_AND_USAGE.md         # [已实现] Linux/Docker 启动、DeepSeek 与飞书长连接部署清单
 ├── templates/                      # [已实现] 默认美观模板（reference.docx A4 + slides_master.pptx 16:9）
 ├── skills/                         # [已实现] 渐进式加载的领域技能包（SKILL.md）
@@ -92,6 +94,8 @@ pkm-agent/
 │   └── write_tech_doc/SKILL.md     # [已实现] 技术方案/调研综述模板与强制路径溯源约束
 ├── prompts/                        # [已实现] 斜杠命令模板（/curate、/brief、/feishu-tidy）
 ├── src/pkm_agent/
+│   ├── _packaging.py               # [已实现] sys.frozen / _MEIPASS 资源查找、MCP 调度与 UTF-8 stdio 适配
+│   ├── launcher.py                 # [已实现] 桌面端统一分发器（双击打开 Web / cli / feishu-setup / _mcp-*）
 │   ├── cli.py                      # [已实现] 终端入口（pkm-agent，支持斜杠命令、SkillLoader 与 --db 知识库）
 │   ├── memory.py                   # [已实现] 跨会话长期记忆（SQLite FTS5 + 原子无损 MEMORY.md 镜像）
 │   ├── web_ui.py                   # [已实现] 本地零依赖 Web 工作台（SSE + 热配置 + 拖拽上传 + 成品下载 + 记忆面板 + HITL 卡片）

@@ -139,14 +139,23 @@ class PromptTemplateLoader:
 
 
 def default_repo_dir(subdir: str) -> Path | None:
-    """Locate bundled skills/ or prompts/ directory relative to CWD, repo root, or sys.prefix share dir."""
+    """Locate bundled skills/ or prompts/ directory relative to CWD, frozen bundle, repo root, or sys.prefix share dir."""
     import sys
 
-    candidates = [
-        Path.cwd() / subdir,
-        Path(__file__).resolve().parents[3] / subdir,
-        Path(sys.prefix) / "share" / "pkm-agent" / subdir,
-    ]
+    from pkm_agent._packaging import frozen_bundle_dir, is_frozen
+
+    candidates: list[Path] = [Path.cwd() / subdir]
+    bundle_dir = frozen_bundle_dir()
+    if bundle_dir is not None:
+        candidates.append(bundle_dir / subdir)
+    if is_frozen():
+        candidates.append(Path(sys.executable).resolve().parent / subdir)
+    candidates.extend(
+        [
+            Path(__file__).resolve().parents[3] / subdir,
+            Path(sys.prefix) / "share" / "pkm-agent" / subdir,
+        ]
+    )
     for p in candidates:
         if p.is_dir():
             return p
