@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pkm-agent"
+version = "0.7.1"
+description = "Source-agnostic personal knowledge base Agent (Folder / File List / Feishu Docs + Multi-Format Parser & Exporter + DeepSeek + Tree Session + HITL + Skills + Evals)"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+feishu-ws = ["lark-oapi>=1.4.0"]
+docs = [
+    "pypdf>=4.0.0",
+    "python-docx>=1.1.0",
+    "python-pptx>=1.0.0",
+    "reportlab>=4.0.0",
+]
+all = [
+    "lark-oapi>=1.4.0",
+    "pypdf>=4.0.0",
+    "python-docx>=1.1.0",
+    "python-pptx>=1.0.0",
+    "reportlab>=4.0.0",
+]
+
+[project.scripts]
+pkm-agent = "pkm_agent.cli:main"
+pkm-agent-web = "pkm_agent.web_ui:main"
+pkm-agent-feishu-setup = "pkm_agent.feishu_setup:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

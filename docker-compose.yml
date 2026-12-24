@@ -1,0 +1,25 @@
+services:
+  pkm-agent-web:
+    build: .
+    container_name: pkm-agent-web
+    restart: unless-stopped
+    ports:
+      # 默认仅绑定本机；如需局域网访问，改为 "8765:8765" 并务必设置 PKM_WEB_AUTH_TOKEN
+      - "${PKM_BIND_HOST:-0.0.0.0}:8765:8765"
+    environment:
+      # 可选：局域网/内网部署时启用 Web 访问令牌
+      PKM_WEB_AUTH_TOKEN: "${PKM_WEB_AUTH_TOKEN:-}"
+      # 可选：也可留空，启动后在浏览器「模型与飞书设置」里热配置
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+    volumes:
+      - ./.agent_state:/data/state
+      # 可选：挂载任意本地知识库文件夹，并在下方 command 中加上 --vault /data/vault
+      # - /path/to/your_notes:/data/vault
+    command:
+      - pkm-agent-web
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8765"
+      - --state-dir
+      - /data/state

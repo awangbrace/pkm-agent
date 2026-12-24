@@ -1,0 +1,60 @@
+# Changelog
+
+All notable changes to `pkm-agent` are documented in this file.
+
+## [0.7.1] - 2026-12-24
+
+### Added
+- **飞书 HITL 交互审批卡片**：高危写操作自动向飞书发送带「✅ 批准放行 / ❌ 拒绝执行」按钮的交互卡片（`msg_type="interactive"`），同时支持长连接 `register_p2_card_action_trigger` 与 Webhook `card.action.trigger` 回调，点击后原地更新卡片为已批准/已拒绝状态，并保留 `/approve` 文本命令兜底。
+- **环境变量自动识别 & Docker 透传**：`WebConfigStore` 首次启动自动识别 `OPENCODE_API_KEY`、`GEMINI_API_KEY`、`DEEPSEEK_API_KEY`、`OPENAI_API_KEY`；`docker-compose.yml` 同步透传新环境变量。
+- **Web 设置页「拉取模型」按钮**：前端设置弹窗接入 `GET /api/models`，一键拉取 OpenCode Go / DeepSeek / Gemini 最新模型列表并填入下拉提示。
+- **文档同步**：更新 `docs/ARCHITECTURE.md` 同步至 `v0.7.1` 完整架构。
+
+## [0.7.0] - 2026-12-24
+
+### Added
+- **多模型无缝切换（DeepSeek / OpenCode Go / Gemini + Custom 预留）**：
+  - `llm/client.py` 新增 `PROVIDER_PRESETS` 与 `create_llm_client()` 工厂，开箱内置 `deepseek`、`opencode-go`、`gemini` 与预留 `custom`（兼容其他 OpenAI 协议与本地免 Key 服务），并预留 `register_llm_provider()` 扩展钩子。
+  - **OpenCode Go 原生合规**：默认指向 `https://opencode.ai/inference/go/v1`，自动携带独立 `User-Agent: pkm-agent/0.7.0` 与会话级 `x-opencode-session` 请求头，支持路由与 Prompt Cache 优化；新增 `GET /api/models` 动态拉取模型列表。
+  - **跨模型字段自动清洗**：发送请求前按厂商能力自动剥离 DeepSeek 专属 `reasoning_content` / `thinking` 字段，同一会话中途在 DeepSeek / OpenCode Go / Gemini 之间热切不会报 HTTP 400。
+- **可插拔内核解耦（`runtime/engine.py`）**：新增极薄 `AgentEngine` Protocol 与 `create_engine()` / `register_engine()` 注册表，将 `web_ui.py` 与 `cli.py` 从 `AgentLoop` 具体实现中解耦，方便后续无痛升级内核。
+
+## [0.6.0] - 2026-12-24
+
+### Added
+- **Web + 飞书双主入口闭环**：
+  - 飞书聊天窗支持直接发送文件（PDF/Word/PPT/Markdown/TXT），机器人自动下载并入库至共享 `uploads/` 索引池，与 Web 端实时同步。
+  - 在飞书对话中调用 `export_document` 生成 Word/PPT/PDF/Markdown 后，机器人自动上传并将成稿作为文件消息回传至飞书聊天窗。
+  - Web 端会话列表增加 `[飞书]` / `[Web]` 通道标识，支持直接在浏览器切换并接续飞书端对话。
+- **飞书文档整理工具补齐（仍坚持只归档不删除）**：新增 `feishu_list_spaces`（列出知识库/云盘入口）、`feishu_search_docs`（关键词搜索飞书文档）、`feishu_append_doc`（原地向已有文档追加内容，HITL 审批）、`feishu_rename_item`（重命名知识库节点，HITL 审批）；一键权限配置清单同步补齐 `im:resource` 与 `search:docs:read`。
+- **Web 局域网一键启动**：新增 `pkm-agent-web --lan --auth-token <口令>` 快捷参数，启动时自动打印局域网访问 IP 地址；`docker-compose.yml` 默认支持 `${PKM_BIND_HOST:-0.0.0.0}:8765:8765`。
+
+### Improved
+- **多格式导出排版升级**：`exporter.py` 新增统一的行内 Markdown 解析器（支持 `**加粗**`、`*斜体*`、`` `代码` ``、`[文字](链接)`），彻底消除导出 Word/PPT/PDF/HTML 中的裸露星号；PPTX 导出支持原生表格与超长要点自动分页（`（续）`），不再硬截断。
+
+## [0.5.0] - 2026-12-23
+
+### Added
+- **Source-Agnostic Multi-Source Input**: Made `--vault` optional across CLI and Web UI, added explicit `--files` file-list mode with allowlist sandboxing (`files/<filename>`), and enabled Pure Feishu / workspace-only mode without requiring WizNote or a local directory.
+- **Multi-Format Parser (`parser.py`)**: Unified parsing and SQLite FTS5 + CJK substring indexing for `.md`, `.markdown`, `.txt`, `.pdf`, `.docx`, and `.pptx`, including zero-dependency `zipfile + ElementTree` OOXML fallbacks and seamless `pkm-agent[docs]` upgrades (`pypdf`, `python-docx`, `python-pptx`).
+- **Multi-Format Exporter (`exporter.py`) & Default Templates (`templates/`)**: Added `export_document` MCP tool (`LOW_WRITE`) supporting `.md`, `.html`, `.docx`, `.pptx`, and `.pdf` (with built-in CJK `STSong-Light` font) strictly sandboxed under `exports/`; bundled `templates/reference.docx` (A4) and `templates/slides_master.pptx` (16:9 widescreen) auto-applied by default.
+- **Web UI Drag-and-Drop Upload & Exports Download**: Added `POST /api/upload` (`multipart/form-data` via stdlib `email.parser` + JSON base64, 25 MB limit, instant reindex + SSE `files_uploaded`), `GET /api/uploads`, `POST /api/uploads/remove`, `GET /api/exports`, and `GET /api/exports/download/<filename>` (RFC 5987 UTF-8 filenames + traversal protection).
+- **One-Click Feishu Long-Connection Bot Setup**: Added `src/pkm_agent/feishu_setup.py` (`pkm-agent-feishu-setup`), `GET /api/feishu/permissions-json` (batch-import permissions JSON), and `POST /api/feishu/quick-setup` (live credential check + auto-enable long-connection mode).
+- **Optional Web UI Access Auth (`--auth-token`)**: Added constant-time `hmac.compare_digest` token protection supporting `Authorization: Bearer`, `X-Auth-Token`, and `HttpOnly; SameSite=Lax` login cookie (`POST /api/auth/login` & `/api/auth/logout`) for safe LAN/intranet deployment.
+- **Stage-4 Golden Evals & Release Kit**: Expanded `evals/cases.json` to 9 cases (adding DOCX retrieval, PDF retrieval, and `export_document` output verification), reached 21/21 passing unit/integration tests, and added `.gitignore`, `LICENSE`, `Dockerfile`, `docker-compose.yml`, `docs/DEPLOY_AND_USAGE.md`, and GitHub Actions CI.
+
+## [0.4.0] - 2026-12-23
+
+### Added
+- **Stage 3 Progressive Skills & Slash Prompts**: Added `SkillLoader` (`skills/curate_notes/SKILL.md`, `skills/write_tech_doc/SKILL.md`), built-in `load_skill` read-only tool, and `PromptTemplateLoader` (`/curate`, `/brief`, `/feishu-tidy`) across CLI, Web UI, and Feishu Bot.
+- **Offline Golden Eval Runner**: Added `evals/cases.json` and `evals/runner.py` measuring pass rate, citation hit rate, skill load rate, steps, and KV Cache hit tokens.
+
+## [0.3.0] - 2026-12-22
+
+### Added
+- **Local Web UI & Feishu Long-Connection Bot**: Built zero-dependency `asyncio` HTTP/1.1 + SSE Web UI (`pkm-agent-web`) with `0600` masked config persistence, tree branching, SSE HITL approval cards, and `lark-oapi` WebSocket Long-Connection Feishu bot (zero public IP) with in-chat `/approve`, `/reject`, `/new`, `/status`.
+
+## [0.2.0] - 2026-12-22
+
+### Added
+- **Stage 1 & 2 Core Runtime**: Pure Python 3.11+ stdlib Agent Loop, Context Manager (KV-cache static prefix, prior-turn `reasoning_content` cleanup, 75% auto-compaction), Tree JSONL `SessionTree`, async HITL `GuardrailInterceptor`, DeepSeek native client (`deepseek-flash` / `deepseek-v4-pro`), local Markdown/Git MCP server with dirty-tree guard, and 7-tool archive-only Feishu Docs MCP server with rollback transaction log.

@@ -1,0 +1,13 @@
+.git
+.agent_state
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+dist
+build
+*.egg-info
+.DS_Store
+.env
+.env.*
+web_config.json

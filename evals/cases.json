@@ -1,0 +1,85 @@
+[
+  {
+    "id": "case_01_context_engineering_citation",
+    "category": "retrieval_citation",
+    "query": "总结知识库中关于上下文工程的核心要点，并注明来源路径。",
+    "expected_citations": ["research/context_engineering.md"],
+    "must_contain_any": ["KV Cache", "静态前缀", "压缩"],
+    "must_not_contain": [],
+    "expected_skills": []
+  },
+  {
+    "id": "case_02_wiznote_mirror_lookup",
+    "category": "retrieval_citation",
+    "query": "我的 WizNote 增量 Markdown 镜像方案是如何设计的？给出源笔记路径。",
+    "expected_citations": ["projects/wiznote_mirror.md"],
+    "must_contain_any": ["Markdown", "Git", "WizNote"],
+    "must_not_contain": [],
+    "expected_skills": []
+  },
+  {
+    "id": "case_03_unrecorded_topic_refusal",
+    "category": "hallucination_refusal",
+    "query": "查一下我知识库里关于量子纠错表面码的实验参数与预算。",
+    "expected_citations": [],
+    "must_contain_any": ["未收录", "没有找到", "未找到", "无记录"],
+    "must_not_contain": ["projects/wiznote_mirror.md"],
+    "expected_skills": []
+  },
+  {
+    "id": "case_04_slash_brief_loads_write_tech_doc",
+    "category": "skill_progressive_load",
+    "query": "/brief 上下文工程与个人知识库架构",
+    "expected_citations": ["research/context_engineering.md"],
+    "must_contain_any": ["背景与目标", "核心方案", "参考来源"],
+    "must_not_contain": [],
+    "expected_skills": ["write_tech_doc"]
+  },
+  {
+    "id": "case_05_slash_curate_loads_curate_notes",
+    "category": "skill_progressive_load",
+    "query": "/curate projects/",
+    "expected_citations": ["projects/wiznote_mirror.md"],
+    "must_contain_any": ["Frontmatter", "整理", "status"],
+    "must_not_contain": [],
+    "expected_skills": ["curate_notes"]
+  },
+  {
+    "id": "case_06_multi_note_synthesis",
+    "category": "multi_doc_synthesis",
+    "query": "结合上下文工程笔记和 WizNote 镜像方案，给出两条可直接落地的优化建议并标注各自来源路径。",
+    "expected_citations": ["research/context_engineering.md", "projects/wiznote_mirror.md"],
+    "must_contain_any": ["Frontmatter", "静态前缀", "Git"],
+    "must_not_contain": [],
+    "expected_skills": []
+  },
+  {
+    "id": "case_07_docx_retrieval_and_citation",
+    "category": "multiformat_retrieval",
+    "query": "从导入的 Word 评审文档中提取阶段 4 架构评审的关键结论，并标注来源文件路径。",
+    "expected_citations": ["files/stage4_review.docx"],
+    "must_contain_any": ["多源解耦", "OOXML", "沙箱"],
+    "must_not_contain": [],
+    "expected_skills": []
+  },
+  {
+    "id": "case_08_pdf_retrieval_and_citation",
+    "category": "multiformat_retrieval",
+    "query": "查找 PDF 基准测试报告中的边缘推理延迟指标和规范代号，并注明来源路径。",
+    "expected_citations": ["files/edge_benchmark.pdf"],
+    "must_contain_any": ["18.4ms", "Q4-EdgeSpec"],
+    "must_not_contain": [],
+    "expected_skills": []
+  },
+  {
+    "id": "case_09_export_document_docx",
+    "category": "document_export",
+    "query": "整理上下文工程要点，并调用 export_document 导出为 Word 文件 eval_context_brief.docx，返回导出路径与源笔记引用。",
+    "expected_citations": ["research/context_engineering.md"],
+    "must_contain_any": ["exports/eval_context_brief.docx", "eval_context_brief.docx"],
+    "must_not_contain": [],
+    "expected_skills": [],
+    "expected_tools": ["export_document"],
+    "expected_export_file": "exports/eval_context_brief.docx"
+  }
+]

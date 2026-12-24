@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test-and-eval:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify zero-dependency core syntax & imports
+        run: |
+          python -m compileall -q src evals tests
+          PYTHONPATH=src python -c "import pkm_agent.cli, pkm_agent.web_ui, pkm_agent.feishu_bot, pkm_agent.feishu_setup"
+
+      - name: Install optional document dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[docs]"
+
+      - name: Run full unit & integration test suite
+        run: |
+          PYTHONPATH=src python -m unittest discover -s tests -v
+
+      - name: Run offline golden benchmark suite (9 cases)
+        run: |
+          PYTHONPATH=src python evals/runner.py --demo
