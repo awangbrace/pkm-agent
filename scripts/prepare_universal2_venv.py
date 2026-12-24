@@ -156,11 +156,11 @@ def _download_wheel(spec: str, dest_dir: Path, platforms: list[str], py_ver: str
     return whls[0]
 
 
-def _delocate_fuse_bin() -> str:
-    cand = Path(sys.executable).parent / "delocate-fuse"
+def _delocate_merge_bin() -> str:
+    cand = Path(sys.executable).parent / "delocate-merge"
     if cand.is_file():
         return str(cand)
-    return "delocate-fuse"
+    return "delocate-merge"
 
 
 def _fuse_distribution(name: str, version: str, py_ver: str, work_root: Path) -> None:
@@ -182,15 +182,15 @@ def _fuse_distribution(name: str, version: str, py_ver: str, work_root: Path) ->
             target_whl = x86_whl
             print(f"[u2] Already universal wheel: {target_whl.name}", flush=True)
         else:
-            fuse_cmd = _delocate_fuse_bin()
-            print(f"[u2] Fusing {x86_whl.name} + {arm_whl.name} via {fuse_cmd}", flush=True)
+            merge_cmd = _delocate_merge_bin()
+            print(f"[u2] Merging {x86_whl.name} + {arm_whl.name} via {merge_cmd}", flush=True)
             subprocess.run(
-                [fuse_cmd, "-w", str(fused_dir), str(x86_whl), str(arm_whl)],
+                [merge_cmd, "-w", str(fused_dir), str(x86_whl), str(arm_whl)],
                 check=True,
             )
             fused_whls = sorted(fused_dir.glob("*.whl"))
             if not fused_whls:
-                raise RuntimeError(f"delocate-fuse produced no wheel for {spec}")
+                raise RuntimeError(f"delocate-merge produced no wheel for {spec}")
             target_whl = fused_whls[0]
 
     print(f"[u2] Installing {target_whl.name} ...", flush=True)
