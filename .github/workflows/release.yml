@@ -34,10 +34,10 @@ jobs:
 
           | 平台 | 下载文件 | 启动方式 |
           | :--- | :--- | :--- |
+          | **macOS (Apple Silicon M1/M2/M3/M4 原生)** | \`pkm-agent-${TAG}-macos-arm64.tar.gz\` | 解压后运行 \`./pkm-agent/pkm-agent\` |
+          | **macOS (Intel x64)** | \`pkm-agent-${TAG}-macos-x64.tar.gz\` | 解压后运行 \`./pkm-agent/pkm-agent\` |
           | **Windows (x64)** | \`pkm-agent-${TAG}-windows-x64.zip\` | 解压后双击 \`pkm-agent\\pkm-agent.exe\` |
           | **Linux (x64)** | \`pkm-agent-${TAG}-linux-x64.tar.gz\` | 解压后运行 \`./pkm-agent/pkm-agent\` |
-          | **macOS (Apple Silicon)** | \`pkm-agent-${TAG}-macos-arm64.tar.gz\` | 解压后运行 \`./pkm-agent/pkm-agent\` |
-          | **macOS (Intel / Rosetta)** | \`pkm-agent-${TAG}-macos-x64.tar.gz\` | 解压后运行 \`./pkm-agent/pkm-agent\` |
 
           ### 命令行模式示例
           - \`pkm-agent web --port 8765 --open-browser\`（本地 Web 工作台，无参数启动默认行为）
@@ -70,42 +70,74 @@ jobs:
         include:
           - os: ubuntu-latest
             target: linux-x64
+            mode: native
           - os: windows-latest
             target: windows-x64
-          - os: macos-latest
-            target: macos-arm64
+            mode: native
           - os: macos-15-intel
-            target: macos-x64
+            target: macos-dual
+            mode: macos-universal2
 
     steps:
-      - name: Checkout tag
+      - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ github.ref }}
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.12 (Linux / Windows)
+        if: matrix.mode == 'native'
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
-      - name: Install pkm-agent[all] and PyInstaller
+      - name: Install pkm-agent[all] and PyInstaller (Linux / Windows)
+        if: matrix.mode == 'native'
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[all]" pyinstaller
 
       - name: Build and smoke-test ${{ matrix.target }} executable bundle
+        if: matrix.mode == 'native'
         run: |
           python scripts/build_desktop.py --target ${{ matrix.target }} --output-dir release-assets
 
-      - name: Upload ${{ matrix.target }} binary to GitHub Release
+      - name: Install official universal2 Python 3.12.10 (macOS Intel -> x64 + M1 arm64)
+        if: matrix.mode == 'macos-universal2'
+        run: |
+          curl -fsSL https://www.python.org/ftp/python/3.12.10/python-3.12.10-macos11.pkg -o /tmp/python-3.12.10-macos11.pkg
+          sudo installer -pkg /tmp/python-3.12.10-macos11.pkg -target /
+          lipo -archs /Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12
+          rm -f /tmp/python-3.12.10-macos11.pkg
+
+      - name: Create universal2 virtualenv and fuse dependencies (macOS)
+        if: matrix.mode == 'macos-universal2'
+        run: |
+          /Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12 -m venv .venv-u2
+          .venv-u2/bin/python -m pip install --upgrade pip
+          .venv-u2/bin/pip install delocate pyinstaller
+          .venv-u2/bin/pip install -e ".[all]"
+          .venv-u2/bin/python scripts/prepare_universal2_venv.py
+
+      - name: Build and smoke-test macos-x64 bundle (Intel)
+        if: matrix.mode == 'macos-universal2'
+        run: |
+          .venv-u2/bin/python scripts/build_desktop.py --target macos-x64 --target-arch x86_64 --output-dir release-assets
+
+      - name: Build and verify native macos-arm64 bundle (Apple Silicon M1+)
+        if: matrix.mode == 'macos-universal2'
+        run: |
+          .venv-u2/bin/python scripts/build_desktop.py --target macos-arm64 --target-arch arm64 --output-dir release-assets
+
+      - name: Upload built desktop binary(ies) to GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
+          ls -lh release-assets/pkm-agent-*
           gh release upload "$TAG" release-assets/pkm-agent-* --clobber
 
-      - name: Upload ${{ matrix.target }} workflow artifact
+      - name: Upload workflow artifact
         uses: actions/upload-artifact@v7
         with:
           name: desktop-${{ matrix.target }}

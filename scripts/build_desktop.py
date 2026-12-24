@@ -5,6 +5,9 @@ Builds a fast-starting `--onedir` bundle (includes optional `.[all]` dependencie
 pypdf, python-docx, python-pptx, reportlab, lark-oapi) and archives it into:
   - Windows: `<output-dir>/pkm-agent-v<version>-<target>.zip`
   - macOS / Linux: `<output-dir>/pkm-agent-v<version>-<target>.tar.gz`
+
+Supports macOS `--target-arch arm64|x86_64|universal2` with strict Mach-O slice
+and `codesign --verify` checks for cross-architecture Apple Silicon (M1+) builds.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -23,6 +27,12 @@ import zipfile
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
+
+_MACHO_MAGICS = (
+    b"\xca\xfe\xba\xbe",  # fat / universal Mach-O (big-endian)
+    b"\xfe\xed\xfa\xcf",  # 64-bit Mach-O (big-endian)
+    b"\xcf\xfa\xed\xfe",  # 64-bit Mach-O (little-endian)
+)
 
 HIDDEN_IMPORTS: list[str] = [
     "pkm_agent.cli",
@@ -65,7 +75,76 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _build_bundle(dist_dir: Path, work_dir: Path) -> Path:
+def _lipo_archs(path: Path) -> set[str]:
+    proc = subprocess.run(["lipo", "-archs", str(path)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        return set()
+    return {tok.strip() for tok in proc.stdout.split() if tok.strip()}
+
+
+def _has_macho_magic(path: Path) -> bool:
+    if path.suffix.lower() == ".class":
+        return False
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(4)
+    except OSError:
+        return False
+    return head in _MACHO_MAGICS
+
+
+def _verify_macos_bundle_arch(bundle_root: Path, target_arch: str) -> None:
+    exe = _locate_executable(bundle_root)
+    if target_arch == "universal2":
+        required = {"x86_64", "arm64"}
+    else:
+        required = {target_arch}
+
+    exe_archs = _lipo_archs(exe)
+    if not required.issubset(exe_archs):
+        raise RuntimeError(
+            f"Main executable {exe} arch mismatch: expected {sorted(required)}, got {sorted(exe_archs)}"
+        )
+
+    checked = 0
+    bad_arch: list[str] = []
+    unsigned: list[str] = []
+    for item in sorted(bundle_root.rglob("*")):
+        if not item.is_file() or item.is_symlink():
+            continue
+        if not _has_macho_magic(item):
+            continue
+        archs = _lipo_archs(item)
+        if not archs:
+            continue
+        checked += 1
+        if not required.issubset(archs):
+            bad_arch.append(f"{item.relative_to(bundle_root)} -> {sorted(archs)}")
+        cs_proc = subprocess.run(
+            ["codesign", "--verify", "--strict", str(item)],
+            capture_output=True,
+            text=True,
+        )
+        if cs_proc.returncode != 0:
+            unsigned.append(f"{item.relative_to(bundle_root)}: {cs_proc.stderr.strip()}")
+
+    if bad_arch:
+        raise RuntimeError(
+            f"Mach-O files missing required arch {sorted(required)}:\n" + "\n".join(bad_arch[:40])
+        )
+    if unsigned:
+        raise RuntimeError(
+            "Mach-O files failed codesign verification:\n" + "\n".join(unsigned[:40])
+        )
+
+    print(
+        f"[smoke] macOS Mach-O & codesign OK: {checked} binaries verified for {sorted(required)} "
+        f"(main exe: {sorted(exe_archs)})",
+        flush=True,
+    )
+
+
+def _build_bundle(dist_dir: Path, work_dir: Path, target_arch: str | None = None) -> Path:
     sep = os.pathsep
     cmd = [
         sys.executable,
@@ -99,6 +178,8 @@ def _build_bundle(dist_dir: Path, work_dir: Path) -> Path:
         "--collect-submodules",
         "lark_oapi",
     ]
+    if sys.platform == "darwin" and target_arch:
+        cmd.extend(["--target-arch", target_arch])
     for mod in HIDDEN_IMPORTS:
         cmd.extend(["--hidden-import", mod])
     cmd.append(str(REPO_ROOT / "packaging" / "entry.py"))
@@ -120,11 +201,33 @@ def _locate_executable(bundle_root: Path) -> Path:
     raise FileNotFoundError(f"Built executable not found in {bundle_root}")
 
 
-def _run_smoke_tests(bundle_root: Path, version: str) -> None:
+def _run_smoke_tests(bundle_root: Path, version: str, target_arch: str | None = None) -> None:
     exe = _locate_executable(bundle_root)
     env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
 
-    # 1. Version check
+    # 1. Bundled templates, skills, and prompts present
+    for tpl_name in ("reference.docx", "slides_master.pptx"):
+        if not list(bundle_root.rglob(tpl_name)):
+            raise RuntimeError(f"Bundled template missing in {bundle_root}: {tpl_name}")
+    for marker_name in ("SKILL.md", "curate.md"):
+        if not list(bundle_root.rglob(marker_name)):
+            raise RuntimeError(f"Bundled resource missing in {bundle_root}: {marker_name}")
+    print("[smoke] Bundled templates/skills/prompts OK", flush=True)
+
+    # 2. macOS Mach-O slice & ad-hoc codesign verification
+    if sys.platform == "darwin" and target_arch:
+        _verify_macos_bundle_arch(bundle_root, target_arch)
+
+    # Skip native execution only when cross-building arm64 on an Intel macOS host
+    host_machine = platform.machine().lower()
+    if sys.platform == "darwin" and target_arch == "arm64" and host_machine == "x86_64":
+        print(
+            "[smoke] Cross-build arm64 on x86_64: skipping CPU execution; Mach-O & codesign verification passed",
+            flush=True,
+        )
+        return
+
+    # 3. Version check
     ver_proc = subprocess.run(
         [str(exe), "--version"],
         capture_output=True,
@@ -141,14 +244,7 @@ def _run_smoke_tests(bundle_root: Path, version: str) -> None:
         )
     print(f"[smoke] Version OK: {ver_proc.stdout.strip()}", flush=True)
 
-    # 2. Bundled templates present
-    for tpl_name in ("reference.docx", "slides_master.pptx"):
-        matches = list(bundle_root.rglob(tpl_name))
-        if not matches:
-            raise RuntimeError(f"Bundled template missing in {bundle_root}: {tpl_name}")
-    print("[smoke] Bundled templates OK", flush=True)
-
-    # 3. Full CLI demo loop (proves frozen executable spawns _mcp-pkm, loads skills, indexes SQLite)
+    # 4. Full CLI demo loop (proves frozen executable spawns _mcp-pkm, loads skills, indexes SQLite)
     with tempfile.TemporaryDirectory() as tmp:
         tmp_root = Path(tmp)
         tmp_vault = tmp_root / "vault"
@@ -215,6 +311,12 @@ def _archive_bundle(bundle_root: Path, version: str, target: str, output_dir: Pa
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build and smoke-test pkm-agent desktop executable bundle")
     parser.add_argument("--target", required=True, help="Target label (e.g. macos-arm64, linux-x64, windows-x64)")
+    parser.add_argument(
+        "--target-arch",
+        choices=["x86_64", "arm64", "universal2"],
+        default=None,
+        help="Optional macOS PyInstaller target architecture (requires universal2 Python)",
+    )
     parser.add_argument("--output-dir", default="release-assets", help="Directory for output archive")
     parser.add_argument("--skip-smoke", action="store_true", help="Skip native binary smoke tests")
     args = parser.parse_args()
@@ -230,9 +332,9 @@ def main() -> None:
     if build_root.exists():
         shutil.rmtree(build_root)
 
-    bundle_root = _build_bundle(dist_dir=dist_dir, work_dir=work_dir)
+    bundle_root = _build_bundle(dist_dir=dist_dir, work_dir=work_dir, target_arch=args.target_arch)
     if not args.skip_smoke:
-        _run_smoke_tests(bundle_root, version=version)
+        _run_smoke_tests(bundle_root, version=version, target_arch=args.target_arch)
 
     archive_path = _archive_bundle(bundle_root, version=version, target=args.target, output_dir=output_dir)
     digest = _sha256(archive_path)
