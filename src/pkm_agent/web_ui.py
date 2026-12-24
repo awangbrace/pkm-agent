@@ -23,14 +23,13 @@ import os
 from pathlib import Path
 import re
 import socket
-import sqlite3
 import sys
 from typing import Any
 import urllib.parse
 import uuid
 import webbrowser
 
-from pkm_agent._packaging import mcp_server_command
+from pkm_agent._packaging import frozen_bundle_dir, mcp_server_command
 from pkm_agent.cli import SYSTEM_PROMPT
 from pkm_agent.feishu_bot import FeishuBotBridge, FeishuLongConnectionRunner, build_hitl_approval_card
 from pkm_agent.feishu_setup import get_permissions_json, is_lark_oapi_installed, verify_feishu_credentials
@@ -41,7 +40,7 @@ from pkm_agent.llm.client import (
     list_provider_presets,
     normalize_provider_name,
 )
-from pkm_agent.memory import VALID_MEMORY_CATEGORIES, MemoryStore
+from pkm_agent.memory import VALID_MEMORY_CATEGORIES, MemoryStore, read_memory_stats
 from pkm_agent.models import AgentConfig, ToolCall
 from pkm_agent.runtime.context import ContextManager
 from pkm_agent.runtime.guardrails import ApprovalDecision, HITLInterceptor, RiskLevel
@@ -49,7 +48,7 @@ from pkm_agent.runtime.engine import create_engine, list_engines
 from pkm_agent.runtime.session import SessionTree
 from pkm_agent.runtime.skills import PromptTemplateLoader, SkillLoader, default_repo_dir
 from pkm_agent.mcp_server.exporter import SUPPORTED_EXPORT_FORMATS
-from pkm_agent.mcp_server.indexer import _db_total_size_bytes
+from pkm_agent.mcp_server.indexer import read_knowledge_stats
 from pkm_agent.mcp_server.parser import SUPPORTED_EXTENSIONS
 from pkm_agent.tools.mcp_client import MCPClientManager
 
@@ -83,6 +82,23 @@ def _mask_secret(value: str) -> str:
     if len(value) <= 8:
         return "*" * len(value)
     return f"{value[:4]}...{value[-4:]}"
+
+
+def _parse_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in {"1", "true", "yes", "on", "y"}:
+            return True
+        if norm in {"0", "false", "no", "off", "n", ""}:
+            return False
+        return default
+    return bool(val)
 
 
 class WebConfigStore:
@@ -128,6 +144,7 @@ class WebConfigStore:
             "vault_dir": "",
             "source_files": [],
         }
+        bool_defaults = {k: bool(v) for k, v in defaults.items() if isinstance(v, bool)}
         if self.config_file.is_file():
             try:
                 saved = json.loads(self.config_file.read_text(encoding="utf-8"))
@@ -135,6 +152,8 @@ class WebConfigStore:
                     defaults.update(saved)
             except (json.JSONDecodeError, OSError):
                 pass
+        for key, orig_default in bool_defaults.items():
+            defaults[key] = _parse_bool(defaults.get(key), default=orig_default)
         return defaults
 
     def get_raw(self) -> dict[str, Any]:
@@ -159,7 +178,7 @@ class WebConfigStore:
                 elif sval and sval != _mask_secret(str(self._data.get(key) or "")):
                     self._data[key] = sval
             elif isinstance(self._data[key], bool):
-                self._data[key] = bool(val)
+                self._data[key] = _parse_bool(val, default=bool(self._data[key]))
             elif isinstance(self._data[key], list):
                 if isinstance(val, list):
                     self._data[key] = [str(x).strip() for x in val if str(x).strip()]
@@ -285,6 +304,10 @@ class WebApprovalHandler:
             task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
         return True
 
+    def get_pending(self, approval_id: str) -> dict[str, Any] | None:
+        item = self.pending.get(approval_id)
+        return item.to_dict() if item is not None else None
+
     def list_pending(self) -> list[dict[str, Any]]:
         return [item.to_dict() for item in self.pending.values()]
 
@@ -319,6 +342,7 @@ class PKMWebApp:
             "pkm_current_session_id", default="default"
         )
         self._session_locks: dict[str, asyncio.Lock] = {}
+        self._session_sys_memory: dict[str, str] = {}
         self._sync_lock = asyncio.Lock()
         self.approval_handler = WebApprovalHandler(
             on_event=self._emit_event,
@@ -336,6 +360,7 @@ class PKMWebApp:
             send_file_fn=feishu_send_file_fn,
             send_card_fn=feishu_send_card_fn,
             exports_snapshot_fn=self._snapshot_exports,
+            get_approval_fn=self.approval_handler.get_pending,
         )
         self.feishu_ws: FeishuLongConnectionRunner | None = None
         self.skill_loader = SkillLoader(default_repo_dir('skills'))
@@ -508,85 +533,21 @@ class PKMWebApp:
             mirror_path=self._effective_workspace_dir() / "memory" / "MEMORY.md",
         )
 
+    def _invalidate_memory_prompt_cache(self, session_id: str | None = None) -> None:
+        if session_id is None:
+            self._session_sys_memory.clear()
+        else:
+            self._session_sys_memory.pop(session_id, None)
+
+    def _load_memory_prompt_summary(self) -> str:
+        with self._open_memory_store() as ms:
+            return ms.build_prompt_summary()
+
     def _get_knowledge_stats(self) -> dict[str, Any]:
         db_file = self._knowledge_db_path()
-        mirror_path = str(self._effective_workspace_dir() / "memory" / "MEMORY.md")
-        doc_stats: dict[str, Any] = {
-            "total_documents": 0,
-            "by_format": {},
-            "by_domain": {},
-            "by_status": {},
-            "by_source": {},
-            "duplicate_groups": 0,
-            "db_path": str(db_file),
-            "db_size_bytes": _db_total_size_bytes(str(db_file)),
-        }
-        mem_stats: dict[str, Any] = {
-            "total_memories": 0,
-            "by_category": {},
-            "mirror_path": mirror_path,
-        }
-        if not db_file.is_file():
-            return {**doc_stats, "memory": mem_stats}
-
-        conn: sqlite3.Connection | None = None
-        try:
-            ro_uri = f"{db_file.resolve().as_uri()}?mode=ro"
-            conn = sqlite3.connect(ro_uri, uri=True)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=5000;")
-
-            has_notes = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notes_meta'"
-            ).fetchone()
-            if has_notes:
-                total_row = conn.execute("SELECT COUNT(*) AS cnt FROM notes_meta").fetchone()
-                doc_stats["total_documents"] = int(total_row["cnt"]) if total_row else 0
-                for key, col in (
-                    ("by_format", "format"),
-                    ("by_domain", "domain"),
-                    ("by_status", "status"),
-                    ("by_source", "source_type"),
-                ):
-                    try:
-                        rows = conn.execute(
-                            f"SELECT {col} AS k, COUNT(*) AS cnt FROM notes_meta "
-                            f"GROUP BY {col} ORDER BY cnt DESC, k ASC"
-                        ).fetchall()
-                        doc_stats[key] = {str(r["k"]): int(r["cnt"]) for r in rows}
-                    except sqlite3.OperationalError:
-                        pass
-                try:
-                    dup_row = conn.execute(
-                        "SELECT COUNT(*) AS cnt FROM ("
-                        "  SELECT content_hash FROM notes_meta WHERE content_hash != '' "
-                        "  GROUP BY content_hash HAVING COUNT(*) > 1"
-                        ")"
-                    ).fetchone()
-                    doc_stats["duplicate_groups"] = int(dup_row["cnt"]) if dup_row else 0
-                except sqlite3.OperationalError:
-                    pass
-
-            has_mem = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
-            ).fetchone()
-            if has_mem:
-                mt_row = conn.execute("SELECT COUNT(*) AS cnt FROM memories").fetchone()
-                mem_stats["total_memories"] = int(mt_row["cnt"]) if mt_row else 0
-                by_cat: dict[str, int] = {}
-                for row in conn.execute(
-                    "SELECT category, COUNT(*) AS cnt FROM memories GROUP BY category ORDER BY cnt DESC, category ASC"
-                ).fetchall():
-                    by_cat[str(row["category"])] = int(row["cnt"])
-                mem_stats["by_category"] = by_cat
-        except sqlite3.Error as exc:
-            doc_stats["error"] = f"{type(exc).__name__}: {exc}"
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+        mirror_path = self._effective_workspace_dir() / "memory" / "MEMORY.md"
+        doc_stats = read_knowledge_stats(db_file)
+        mem_stats = read_memory_stats(db_file, mirror_path=mirror_path)
         return {**doc_stats, "memory": mem_stats}
 
     async def _sync_pkm_server(self) -> None:
@@ -608,6 +569,7 @@ class PKMWebApp:
                 pkm_args.extend(str(f) for f in files)
             cmd, cmd_env = mcp_server_command("pkm", pkm_args)
             await self.mcp.connect_server(name="pkm", command=cmd, env=cmd_env)
+            self._invalidate_memory_prompt_cache()
 
     async def startup(self) -> None:
         loop = asyncio.get_running_loop()
@@ -708,6 +670,7 @@ class PKMWebApp:
     def _reset_session(self, session_id: str) -> str:
         tree = self._load_session(session_id)
         tree.fork(None)
+        self._invalidate_memory_prompt_cache(session_id)
         return f"已为当前会话开启全新分支（session={session_id}）。"
 
     def _format_bot_status(self) -> str:
@@ -756,8 +719,13 @@ class PKMWebApp:
                     auto_approve_low_write=bool(cfg.get("auto_approve_low_write", False)),
                 )
                 expanded_query, _ = self.prompt_loader.expand(query)
-                with self._open_memory_store() as ms:
-                    mem_summary = ms.build_prompt_summary()
+                if session_id not in self._session_sys_memory:
+                    summary = await asyncio.to_thread(self._load_memory_prompt_summary)
+                    if len(self._session_sys_memory) >= 256:
+                        oldest_key = next(iter(self._session_sys_memory))
+                        self._session_sys_memory.pop(oldest_key, None)
+                    self._session_sys_memory[session_id] = summary
+                mem_summary = self._session_sys_memory[session_id]
                 full_sys = SYSTEM_PROMPT + self.skill_loader.build_catalog_prompt() + mem_summary
                 ctx = ContextManager(system_prompt=full_sys, session=session, tmp_dir=self.state_dir / "tmp")
                 loop = create_engine(
@@ -1095,6 +1063,7 @@ class PKMWebApp:
                     return res, ms.stats()
 
             res, mem_stats = await asyncio.to_thread(_do_remember)
+            self._invalidate_memory_prompt_cache()
             await self._send_json(writer, 200, {**res, "stats": mem_stats})
             return
 
@@ -1111,6 +1080,8 @@ class PKMWebApp:
                     return deleted, ms.stats()
 
             deleted, mem_stats = await asyncio.to_thread(_do_forget)
+            if deleted:
+                self._invalidate_memory_prompt_cache()
             await self._send_json(
                 writer,
                 200 if deleted else 404,
@@ -1236,6 +1207,7 @@ class PKMWebApp:
             tree = self._load_session(sid)
             try:
                 tree.fork(node_id)
+                self._invalidate_memory_prompt_cache(sid)
             except KeyError:
                 await self._send_json(writer, 404, {"error": f"Session node not found: {node_id}"})
                 return
@@ -1249,7 +1221,7 @@ class PKMWebApp:
             if not query:
                 await self._send_json(writer, 400, {"error": "query is required"})
                 return
-            if body.get("sync"):
+            if _parse_bool(body.get("sync"), default=False):
                 answer = await self._run_session_query(session_id, query)
                 await self._send_json(
                     writer, 200, {"status": "completed", "session_id": session_id, "final_answer": answer}
@@ -1359,7 +1331,7 @@ class PKMWebApp:
             body = _parse_json_object(raw_body)
             ok = self.approval_handler.resolve(
                 approval_id=approval_id,
-                approved=bool(body.get("approved", False)),
+                approved=_parse_bool(body.get("approved"), default=False),
                 feedback=str(body.get("feedback") or ""),
             )
             await self._send_json(writer, 200 if ok else 404, {"resolved": ok, "approval_id": approval_id})
@@ -1381,8 +1353,8 @@ class PKMWebApp:
             raw_cfg = self.config_store.get_raw()
             app_id = str(payload.get("app_id") or raw_cfg.get("feishu_app_id") or "").strip()
             app_secret = str(payload.get("app_secret") or raw_cfg.get("feishu_app_secret") or "").strip()
-            include_docs = bool(payload.get("include_docs", True))
-            skip_verify = bool(payload.get("skip_verify", False))
+            include_docs = _parse_bool(payload.get("include_docs"), default=True)
+            skip_verify = _parse_bool(payload.get("skip_verify"), default=False)
 
             if not app_id or not app_secret:
                 await self._send_json(writer, 400, {"ok": False, "error": "请先填入 FEISHU_APP_ID 和 FEISHU_APP_SECRET"})
@@ -1451,763 +1423,27 @@ class PKMWebApp:
         await self._send_json(writer, 404, {"error": f"Not found: {method} {path}"})
 
 
-WEB_UI_HTML = r"""<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>pkm-agent 本地工作台</title>
-  <style>
-    :root { --bg:#0f172a; --panel:#1e293b; --border:#334155; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --danger:#ef4444; }
-    * { box-sizing:border-box; }
-    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); display:flex; height:100vh; overflow:hidden; }
-    aside { width:280px; background:var(--panel); border-right:1px solid var(--border); display:flex; flex-direction:column; padding:14px; gap:12px; overflow-y:auto; }
-    main { flex:1; display:flex; flex-direction:column; min-width:0; }
-    header { padding:12px 18px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; gap:12px; background:#111c33; }
-    .badge { font-size:12px; padding:3px 8px; border-radius:999px; background:#0b2942; color:var(--accent); border:1px solid #1d4ed8; }
-    .badge.ok { background:#052e16; color:#4ade80; border-color:#16a34a; }
-    .badge.warn { background:#2a1f0d; color:#fbbf24; border-color:#d97706; }
-    button { background:var(--accent); color:#0f172a; border:none; border-radius:8px; padding:7px 12px; font-weight:600; cursor:pointer; font-size:13px; }
-    button.sec { background:#334155; color:var(--text); }
-    button.danger { background:var(--danger); color:#fff; }
-    button.ok { background:var(--ok); color:#052e16; }
-    .section-title { font-size:12px; text-transform:uppercase; color:var(--muted); letter-spacing:.05em; margin:4px 0; }
-    .list-item { padding:7px 9px; border-radius:6px; cursor:pointer; font-size:13px; border:1px solid transparent; margin-bottom:4px; }
-    .list-item:hover, .list-item.active { background:#0f172a; border-color:var(--border); }
-    .node-item { font-size:12px; padding:5px 7px; border-left:2px solid var(--border); margin-bottom:4px; cursor:pointer; color:var(--muted); }
-    .node-item.head { border-left-color:var(--accent); color:var(--text); background:#0f172a; }
-    #chat { flex:1; overflow-y:auto; padding:18px; display:flex; flex-direction:column; gap:12px; }
-    .msg { max-width:85%; padding:10px 14px; border-radius:10px; line-height:1.55; white-space:pre-wrap; word-break:break-word; font-size:14px; }
-    .msg.user { align-self:flex-end; background:#0369a1; color:#fff; }
-    .msg.assistant { align-self:flex-start; background:var(--panel); border:1px solid var(--border); }
-    .msg.tool { align-self:flex-start; background:#0b1324; border:1px dashed var(--border); color:var(--muted); font-size:12px; }
-    details.reasoning { margin-bottom:8px; font-size:12px; color:var(--muted); background:#0b1324; padding:6px 8px; border-radius:6px; }
-    #approvals { padding:0 18px; display:flex; flex-direction:column; gap:8px; }
-    .approval-card { background:#2a1f0d; border:1px solid var(--warn); border-radius:8px; padding:12px; font-size:13px; }
-    .approval-card pre { background:#0f172a; padding:8px; border-radius:6px; overflow-x:auto; max-height:150px; font-size:12px; }
-    .composer { padding:12px 18px; border-top:1px solid var(--border); display:flex; gap:10px; background:#111c33; }
-    textarea { flex:1; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:10px; resize:none; height:52px; font-family:inherit; font-size:14px; }
-    .modal-bg { position:fixed; inset:0; background:rgba(2,6,23,.75); display:none; align-items:center; justify-content:center; z-index:50; }
-    .modal { width:min(580px,92vw); max-height:88vh; overflow-y:auto; background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:18px; display:flex; flex-direction:column; gap:10px; }
-    label { display:flex; flex-direction:column; gap:4px; font-size:13px; color:var(--muted); }
-    input[type=text], input[type=password], select { background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:8px; font-size:13px; }
-    .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
-    .pill { display:inline-block; font-size:11px; padding:2px 7px; border-radius:999px; background:#0f172a; border:1px solid var(--border); margin:2px; color:var(--muted); }
-    .drop-zone { border:1.5px dashed var(--border); border-radius:8px; padding:10px; text-align:center; font-size:12px; color:var(--muted); cursor:pointer; background:#0f172a; transition:border-color .15s, background .15s; }
-    .drop-zone:hover, .drop-zone.drag-over { border-color:var(--accent); background:#0b2942; color:var(--text); }
-    main.drag-over { outline:2px dashed var(--accent); outline-offset:-6px; }
-    .file-chip { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:12px; padding:5px 8px; border-radius:6px; background:#0f172a; border:1px solid var(--border); margin-top:4px; }
-    .file-chip button { padding:2px 6px; font-size:11px; background:#334155; color:var(--text); }
-  </style>
-</head>
-<body>
-  <aside>
-    <div class="row" style="justify-content:space-between;">
-      <strong>pkm-agent</strong>
-      <button class="sec" onclick="newSession()">+ 新会话</button>
-    </div>
-    <div class="section-title">会话列表</div>
-    <div id="sessionList"></div>
-    <div class="section-title">树状分支（点击分叉）</div>
-    <div id="treeList"></div>
-    <div class="section-title">拖拽上传文档（即时索引）</div>
-    <div id="dropZone" class="drop-zone" onclick="document.getElementById('fileInput').click()">
-      拖拽或点击上传<br/>.md / .txt / .pdf / .docx / .pptx
-    </div>
-    <input id="fileInput" type="file" multiple accept=".md,.markdown,.txt,.pdf,.docx,.pptx" style="display:none" />
-    <div id="uploadedFiles"></div>
-    <div class="section-title">导出成品（点击下载）</div>
-    <div id="exportedFiles"></div>
-    <div class="row" style="justify-content:space-between;">
-      <div class="section-title" style="margin:0;">本地知识库与长期记忆</div>
-      <button class="sec" style="padding:2px 7px;font-size:11px;" onclick="addMemoryPrompt()">+ 记一条</button>
-    </div>
-    <div id="knowledgeStats" style="font-size:12px;color:var(--muted);"></div>
-    <div id="memoryList"></div>
-    <div class="section-title">已挂载 MCP 工具</div>
-    <div id="toolPills"></div>
-  </aside>
 
-  <main>
-    <header>
-      <div class="row">
-        <span id="modelBadge" class="badge">加载中...</span>
-        <span id="feishuWsBadge" class="badge">飞书长连接: 未启用</span>
-        <span id="vaultLabel" style="font-size:12px;color:var(--muted);"></span>
-      </div>
-      <div class="row">
-        <span id="runStatus" style="font-size:12px;color:var(--muted);">就绪</span>
-        <button class="sec" onclick="openSettings()">模型与飞书设置</button>
-        <button id="logoutBtn" class="sec" style="display:none" onclick="logoutAuth()">退出</button>
-      </div>
-    </header>
-    <div id="chat"></div>
-    <div id="approvals"></div>
-    <div class="composer">
-      <textarea id="queryInput" placeholder="输入问题、整理要求或飞书文档链接（Ctrl+Enter 发送）..."></textarea>
-      <button onclick="sendChat()">发送</button>
-    </div>
-  </main>
+def _load_web_ui_html() -> str:
+    """Load the static Web UI HTML from package assets (source tree, wheel, or PyInstaller bundle)."""
+    candidates: list[Path] = [Path(__file__).resolve().parent / "web_assets" / "index.html"]
+    bundle = frozen_bundle_dir()
+    if bundle is not None:
+        candidates.append(bundle / "pkm_agent" / "web_assets" / "index.html")
+        candidates.append(bundle / "web_assets" / "index.html")
+    for cand in candidates:
+        if cand.is_file():
+            return cand.read_text(encoding="utf-8")
+    try:
+        from importlib.resources import files
 
-  <div id="authModal" class="modal-bg" style="z-index:80;">
-    <div class="modal" style="width:min(380px,92vw);">
-      <strong>pkm-agent 访问验证</strong>
-      <div style="font-size:12px;color:var(--muted);">当前服务已启用 --auth-token 保护，请输入访问令牌。</div>
-      <input id="authTokenInput" type="password" placeholder="输入访问令牌..." />
-      <div id="authErr" style="font-size:12px;color:var(--danger);"></div>
-      <button onclick="submitAuth()">验证并进入</button>
-    </div>
-  </div>
-
-  <div id="settingsModal" class="modal-bg">
-    <div class="modal">
-      <div class="row" style="justify-content:space-between;">
-        <strong>模型、飞书文档与飞书机器人配置</strong>
-        <button class="sec" onclick="closeSettings()">关闭</button>
-      </div>
-      <div class="section-title">0. 知识源配置（可选：文件夹 / 文件列表 / 纯飞书模式）</div>
-      <label>本地文件夹路径（留空则为纯飞书或仅文件列表模式）<input id="cfg_vault_dir" type="text" placeholder="/path/to/folder（可选）" /></label>
-      <label>指定文件列表（每行一个路径，支持 .md/.txt/.pdf/.docx/.pptx）<textarea id="cfg_source_files" rows="3" placeholder="/path/to/report.pdf&#10;/path/to/spec.docx"></textarea></label>
-
-      <div class="section-title">1. 大模型配置</div>
-      <label>服务商
-        <select id="cfg_provider" onchange="onProviderChange()">
-          <option value="deepseek">DeepSeek（deepseek-flash / deepseek-v4-pro）</option>
-          <option value="opencode-go">OpenCode Go（单 Key 畅用多模型）</option>
-          <option value="gemini">Google Gemini（gemini-2.5-flash / pro）</option>
-          <option value="custom">Custom（其他 OpenAI 兼容 / 本地 Ollama 预留）</option>
-          <option value="demo">离线 Demo Mock（免 Key 测试）</option>
-        </select>
-      </label>
-      <label>模型名称
-        <div style="display:flex;gap:8px;align-items:center">
-          <input id="cfg_model" list="modelSuggestions" type="text" placeholder="deepseek-flash" style="flex:1" />
-          <button type="button" class="btn-secondary" onclick="fetchModelsList()" style="white-space:nowrap">拉取模型</button>
-        </div>
-        <datalist id="modelSuggestions"></datalist>
-        <div id="modelsHint" style="font-size:11px;color:var(--muted);margin-top:4px"></div>
-      </label>
-      <label>API Key（留空保持原值）<input id="cfg_api_key" type="password" placeholder="sk-..." /></label>
-      <label>自定义 Base URL（可选）<input id="cfg_base_url" type="text" placeholder="https://api.deepseek.com" /></label>
-      <div class="row">
-        <label style="flex-direction:row;align-items:center;"><input id="cfg_thinking" type="checkbox" /> 启用思考模式（Thinking）</label>
-        <label style="flex-direction:row;align-items:center;"><input id="cfg_auto_low" type="checkbox" /> 自动放行本地草稿写入</label>
-      </div>
-
-      <div class="section-title">2. 飞书机器人与云文档 · 一键极速配置</div>
-      <div style="background:#0f172a;border:1px solid var(--border);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px;">
-        <div style="font-size:12px;color:var(--muted);">
-          只需 2 步：① 在飞书后台批量导入权限 JSON → ② 填好下方 App ID / Secret 点击「一键校验并启用」。
-        </div>
-        <div class="row">
-          <a href="https://open.feishu.cn/app" target="_blank" style="color:var(--accent);font-size:12px;text-decoration:none;">打开飞书开放平台 ↗</a>
-          <button type="button" class="sec" onclick="copyFeishuPerms()">一键复制权限 JSON</button>
-          <button type="button" class="ok" onclick="quickSetupFeishu()">一键校验并启用飞书机器人</button>
-        </div>
-        <div id="feishuQuickMsg" style="font-size:12px;color:var(--accent);"></div>
-      </div>
-      <label style="flex-direction:row;align-items:center;"><input id="cfg_feishu_enabled" type="checkbox" /> 启用飞书云文档与目录整理 MCP（11 工具）</label>
-      <label>FEISHU_APP_ID <input id="cfg_feishu_app_id" type="text" placeholder="cli_..." /></label>
-      <label>FEISHU_APP_SECRET（留空保持原值）<input id="cfg_feishu_app_secret" type="password" /></label>
-      <label>FEISHU_USER_ACCESS_TOKEN（个人云空间可选）<input id="cfg_feishu_uat" type="password" /></label>
-
-      <div class="section-title">3. 飞书机器人对话</div>
-      <label style="flex-direction:row;align-items:center;"><input id="cfg_feishu_bot" type="checkbox" /> 启用飞书机器人对话</label>
-      <label>接入方式
-        <select id="cfg_feishu_bot_mode">
-          <option value="long_connection">长连接模式（WebSocket，免公网 IP，需 pip install lark-oapi）</option>
-          <option value="webhook">Webhook 回调模式（POST /api/feishu/events）</option>
-        </select>
-      </label>
-      <label>FEISHU_VERIFICATION_TOKEN（仅 Webhook 模式需要）<input id="cfg_feishu_vtoken" type="password" /></label>
-      <div style="font-size:12px;color:var(--muted);">
-        机器人指令：<code>/approve &lt;id&gt;</code>、<code>/reject &lt;id&gt; 原因</code>、<code>/new</code>、<code>/status</code>
-      </div>
-
-      <div class="row" style="justify-content:flex-end;margin-top:8px;">
-        <button onclick="saveSettings()">保存并热重载</button>
-      </div>
-    </div>
-  </div>
-
-  <script>
-    let currentSession = "default";
-    let pendingApprovals = [];
-
-    let sse = null;
-    function connectSSE() {
-      if (sse) return;
-      sse = new EventSource("/api/events");
-      sse.addEventListener("hitl_pending", e => {
-        pendingApprovals.push(JSON.parse(e.data));
-        renderApprovals();
-      });
-      sse.addEventListener("hitl_resolved", e => {
-        const d = JSON.parse(e.data);
-        pendingApprovals = pendingApprovals.filter(x => x.approval_id !== d.approval_id);
-        renderApprovals();
-      });
-      sse.addEventListener("run_completed", e => {
-        const d = JSON.parse(e.data);
-        document.getElementById("runStatus").textContent = `完成（${d.steps_taken}步 | Tokens: ${d.total_tokens}）`;
-        if (d.session_id === currentSession) loadSession(currentSession);
-        fetchStatus();
-      });
-      sse.addEventListener("files_uploaded", () => { fetchStatus(); });
-      sse.addEventListener("run_error", e => {
-        const d = JSON.parse(e.data);
-        document.getElementById("runStatus").textContent = `出错：${d.error}`;
-      });
-    }
-
-    async function submitAuth() {
-      const tok = document.getElementById("authTokenInput").value;
-      const res = await fetch("/api/auth/login", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({token: tok})
-      });
-      if (res.ok) {
-        document.getElementById("authModal").style.display = "none";
-        document.getElementById("authErr").textContent = "";
-        await fetchStatus();
-      } else {
-        document.getElementById("authErr").textContent = "访问令牌错误，请重试";
-      }
-    }
-
-    async function logoutAuth() {
-      await fetch("/api/auth/logout", {method: "POST"});
-      if (sse) { sse.close(); sse = null; }
-      document.getElementById("authTokenInput").value = "";
-      document.getElementById("authModal").style.display = "flex";
-    }
-
-    async function fetchStatus() {
-      const res = await fetch("/api/status");
-      if (res.status === 401) {
-        document.getElementById("authModal").style.display = "flex";
-        return;
-      }
-      const data = await res.json();
-      if (data.auth_enabled) document.getElementById("logoutBtn").style.display = "inline-block";
-      connectSSE();
-      document.getElementById("vaultLabel").textContent = data.vault || "工作区模式（未绑定本地目录）";
-      document.getElementById("modelBadge").textContent = `${data.config.provider} / ${data.config.model}`;
-      const ws = data.feishu_ws || {status: "stopped", detail: ""};
-      const wsBadge = document.getElementById("feishuWsBadge");
-      wsBadge.title = ws.detail || "";
-      if (ws.status === "connected" || ws.status === "starting") {
-        wsBadge.className = "badge ok";
-        wsBadge.textContent = `飞书长连接: ${ws.status === "connected" ? "已连接" : "连接中"}`;
-      } else if (ws.status === "missing_lark_oapi" || ws.status === "error") {
-        wsBadge.className = "badge warn";
-        wsBadge.textContent = `飞书长连接: ${ws.detail || ws.status}`;
-      } else {
-        wsBadge.className = "badge";
-        wsBadge.textContent = data.config.feishu_bot_enabled ? `飞书机器人: ${data.config.feishu_bot_mode}` : "飞书机器人: 未启用";
-      }
-
-      const toolPillsEl = document.getElementById("toolPills");
-      toolPillsEl.innerHTML = "";
-      for (const t of data.tools || []) {
-        const span = document.createElement("span");
-        span.className = "pill";
-        span.title = String(t.description || "");
-        span.textContent = String(t.name || "");
-        toolPillsEl.appendChild(span);
-      }
-      renderUploadedFiles(data.uploaded_files || []);
-      renderExportedFiles(data.exported_files || []);
-      renderKnowledgeStats(data.knowledge_stats || null);
-      await fetchMemories();
-      const sl = document.getElementById("sessionList");
-      sl.innerHTML = "";
-      const sessions = data.sessions || [];
-      if (!sessions.length) {
-        const empty = document.createElement("div");
-        empty.style.cssText = "font-size:12px;color:var(--muted)";
-        empty.textContent = "暂无历史会话";
-        sl.appendChild(empty);
-      } else {
-        for (const s of sessions) {
-          const item = document.createElement("div");
-          item.className = "list-item" + (s.session_id === currentSession ? " active" : "");
-          item.addEventListener("click", () => loadSession(s.session_id));
-          const titleDiv = document.createElement("div");
-          const tag = document.createElement("span");
-          tag.style.cssText = s.channel === "feishu"
-            ? "font-size:10px;padding:1px 5px;border-radius:4px;margin-right:4px;background:#dbeafe;color:#1d4ed8"
-            : "font-size:10px;padding:1px 5px;border-radius:4px;margin-right:4px;background:#e2e8f0;color:#334155";
-          tag.textContent = s.channel === "feishu" ? "飞书" : "Web";
-          titleDiv.appendChild(tag);
-          titleDiv.appendChild(document.createTextNode(String(s.session_id || "")));
-          const updatedDiv = document.createElement("div");
-          updatedDiv.style.cssText = "font-size:11px;color:var(--muted)";
-          updatedDiv.textContent = String(s.updated || "");
-          item.appendChild(titleDiv);
-          item.appendChild(updatedDiv);
-          sl.appendChild(item);
-        }
-      }
-      pendingApprovals = data.pending_approvals || [];
-      renderApprovals();
-    }
-
-    async function loadSession(sid) {
-      currentSession = sid;
-      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`);
-      const data = await res.json();
-      const chat = document.getElementById("chat");
-      chat.innerHTML = "";
-      for (const m of data.messages) {
-        const div = document.createElement("div");
-        div.className = `msg ${m.role}`;
-        if (m.reasoning_content) {
-          const det = document.createElement("details");
-          det.className = "reasoning";
-          const sum = document.createElement("summary");
-          sum.textContent = "思考过程";
-          det.appendChild(sum);
-          det.appendChild(document.createTextNode(String(m.reasoning_content)));
-          div.appendChild(det);
-        }
-        const body = document.createElement("div");
-        body.textContent = m.role === "tool" ? `[工具 ${m.name}] ${m.content}` : (m.content || (m.tool_calls ? `调用工具: ${m.tool_calls.map(c => c.function.name).join(', ')}` : ""));
-        div.appendChild(body);
-        chat.appendChild(div);
-      }
-      chat.scrollTop = chat.scrollHeight;
-      const treeList = document.getElementById("treeList");
-      treeList.innerHTML = "";
-      for (const n of data.nodes || []) {
-        const nd = document.createElement("div");
-        nd.className = "node-item" + (n.is_head ? " head" : "");
-        nd.textContent = `[${n.id}] ${n.role}: ${n.preview || ""}`;
-        nd.addEventListener("click", () => forkNode(n.id));
-        treeList.appendChild(nd);
-      }
-      fetchStatus();
-    }
-
-    async function forkNode(nid) {
-      if (!confirm(`从节点 ${nid} 分叉新建分支？原分支记录不会被删除。`)) return;
-      await fetch(`/api/sessions/${encodeURIComponent(currentSession)}/fork`, {
-        method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({node_id: nid})
-      });
-      await loadSession(currentSession);
-    }
-
-    function newSession() {
-      currentSession = "web_" + new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
-      document.getElementById("chat").innerHTML = "";
-      document.getElementById("treeList").innerHTML = "";
-      fetchStatus();
-    }
-
-    async function sendChat() {
-      const box = document.getElementById("queryInput");
-      const query = box.value.trim();
-      if (!query) return;
-      box.value = "";
-      document.getElementById("runStatus").textContent = "思考与检索中...";
-      await fetch("/api/chat", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({session_id: currentSession, query})
-      });
-      await loadSession(currentSession);
-    }
-
-    function renderApprovals() {
-      const el = document.getElementById("approvals");
-      el.innerHTML = "";
-      for (const a of pendingApprovals) {
-        const card = document.createElement("div");
-        card.className = "approval-card";
-        const header = document.createElement("div");
-        const strong = document.createElement("strong");
-        strong.textContent = `[HITL 审批 #${a.approval_id}]`;
-        header.appendChild(strong);
-        header.appendChild(document.createTextNode(" 工具："));
-        const codeEl = document.createElement("code");
-        codeEl.textContent = String(a.tool_name || "");
-        header.appendChild(codeEl);
-        header.appendChild(document.createTextNode(`（风险：${a.risk}，会话：${a.session_id}）`));
-        const pre = document.createElement("pre");
-        pre.textContent = String(a.preview || "");
-        const row = document.createElement("div");
-        row.className = "row";
-        const okBtn = document.createElement("button");
-        okBtn.className = "ok";
-        okBtn.textContent = "批准执行";
-        okBtn.addEventListener("click", () => resolveApproval(a.approval_id, true));
-        const rejectBtn = document.createElement("button");
-        rejectBtn.className = "danger";
-        rejectBtn.textContent = "拒绝并反馈";
-        rejectBtn.addEventListener("click", () => resolveApproval(a.approval_id, false));
-        row.appendChild(okBtn);
-        row.appendChild(rejectBtn);
-        card.appendChild(header);
-        card.appendChild(pre);
-        card.appendChild(row);
-        el.appendChild(card);
-      }
-    }
-
-    async function resolveApproval(id, approved) {
-      let feedback = "";
-      if (!approved) {
-        feedback = prompt("可选：输入拒绝原因或修改建议（将直接回传给 Agent）") || "";
-      }
-      await fetch(`/api/approvals/${id}`, {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({approved, feedback})
-      });
-      pendingApprovals = pendingApprovals.filter(x => x.approval_id !== id);
-      renderApprovals();
-    }
-
-    async function openSettings() {
-      const res = await fetch("/api/config");
-      if (!res.ok) {
-        let msg = "读取配置失败（HTTP " + res.status + "）";
-        try {
-          const err = await res.json();
-          if (err && err.error) msg = err.error;
-        } catch (_) {}
-        alert(msg);
-        return;
-      }
-      const c = await res.json();
-      document.getElementById("cfg_vault_dir").value = c.vault_dir || "";
-      document.getElementById("cfg_source_files").value = (c.source_files || []).join("\n");
-      document.getElementById("cfg_provider").value = c.provider;
-      document.getElementById("cfg_model").value = c.model;
-      document.getElementById("cfg_api_key").value = "";
-      document.getElementById("cfg_api_key").placeholder = c.api_key_set ? `已配置 (${c.api_key})，留空保持不变` : "sk-...";
-      document.getElementById("cfg_base_url").value = c.base_url || "";
-      document.getElementById("cfg_thinking").checked = !!c.thinking;
-      document.getElementById("cfg_auto_low").checked = !!c.auto_approve_low_write;
-      document.getElementById("cfg_feishu_enabled").checked = !!c.feishu_enabled;
-      document.getElementById("cfg_feishu_app_id").value = c.feishu_app_id || "";
-      document.getElementById("cfg_feishu_app_secret").value = "";
-      document.getElementById("cfg_feishu_app_secret").placeholder = c.feishu_app_secret_set ? `已配置 (${c.feishu_app_secret})` : "";
-      document.getElementById("cfg_feishu_uat").value = "";
-      document.getElementById("cfg_feishu_uat").placeholder = c.feishu_user_access_token_set ? `已配置 (${c.feishu_user_access_token})` : "";
-      document.getElementById("cfg_feishu_bot").checked = !!c.feishu_bot_enabled;
-      document.getElementById("cfg_feishu_bot_mode").value = c.feishu_bot_mode || "long_connection";
-      document.getElementById("cfg_feishu_vtoken").value = "";
-      document.getElementById("cfg_feishu_vtoken").placeholder = c.feishu_verification_token_set ? `已配置 (${c.feishu_verification_token})` : "";
-      document.getElementById("settingsModal").style.display = "flex";
-    }
-
-    function closeSettings() { document.getElementById("settingsModal").style.display = "none"; }
-
-    async function copyFeishuPerms() {
-      const res = await fetch("/api/feishu/permissions-json");
-      const data = await res.json();
-      const text = JSON.stringify(data.full, null, 2);
-      const msgEl = document.getElementById("feishuQuickMsg");
-      try {
-        await navigator.clipboard.writeText(text);
-        msgEl.textContent = "已复制飞书权限 JSON！请到飞书开放平台「权限管理 → 批量导入/导出权限」粘贴导入。";
-      } catch {
-        prompt("请手动复制以下飞书权限 JSON：", text);
-      }
-    }
-
-    async function quickSetupFeishu() {
-      const msgEl = document.getElementById("feishuQuickMsg");
-      msgEl.textContent = "正在校验飞书凭证并启动长连接...";
-      const res = await fetch("/api/feishu/quick-setup", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({
-          app_id: document.getElementById("cfg_feishu_app_id").value,
-          app_secret: document.getElementById("cfg_feishu_app_secret").value,
-          include_docs: true
-        })
-      });
-      const data = await res.json();
-      if (!data.ok) {
-        msgEl.textContent = "配置失败：" + (data.error || "请检查 App ID / App Secret");
-        return;
-      }
-      document.getElementById("cfg_feishu_enabled").checked = true;
-      document.getElementById("cfg_feishu_bot").checked = true;
-      document.getElementById("cfg_feishu_bot_mode").value = "long_connection";
-      msgEl.textContent = "✅ " + data.token_message + "。" + data.next_step;
-      await fetchStatus();
-    }
-
-    async function saveSettings() {
-      const payload = {
-        vault_dir: document.getElementById("cfg_vault_dir").value,
-        source_files: document.getElementById("cfg_source_files").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
-        provider: document.getElementById("cfg_provider").value,
-        model: document.getElementById("cfg_model").value,
-        api_key: document.getElementById("cfg_api_key").value,
-        base_url: document.getElementById("cfg_base_url").value,
-        thinking: document.getElementById("cfg_thinking").checked,
-        auto_approve_low_write: document.getElementById("cfg_auto_low").checked,
-        feishu_enabled: document.getElementById("cfg_feishu_enabled").checked,
-        feishu_app_id: document.getElementById("cfg_feishu_app_id").value,
-        feishu_app_secret: document.getElementById("cfg_feishu_app_secret").value,
-        feishu_user_access_token: document.getElementById("cfg_feishu_uat").value,
-        feishu_bot_enabled: document.getElementById("cfg_feishu_bot").checked,
-        feishu_bot_mode: document.getElementById("cfg_feishu_bot_mode").value,
-        feishu_verification_token: document.getElementById("cfg_feishu_vtoken").value,
-      };
-      const res = await fetch("/api/config", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload) });
-      if (!res.ok) {
-        let msg = "保存配置失败（HTTP " + res.status + "）";
-        try {
-          const err = await res.json();
-          if (err && err.error) msg = err.error;
-        } catch (_) {}
-        alert(msg);
-        return;
-      }
-      closeSettings();
-      await fetchStatus();
-    }
-
-    function renderExportedFiles(files) {
-      const el = document.getElementById("exportedFiles");
-      el.innerHTML = "";
-      if (!files.length) {
-        const empty = document.createElement("div");
-        empty.style.cssText = "font-size:12px;color:var(--muted);";
-        empty.textContent = "暂无导出文件";
-        el.appendChild(empty);
-        return;
-      }
-      for (const f of files) {
-        const chip = document.createElement("div");
-        chip.className = "file-chip";
-        const span = document.createElement("span");
-        span.title = String(f.updated || "");
-        span.textContent = `${f.filename} (${Math.max(1, Math.round(f.bytes / 1024))}KB)`;
-        chip.appendChild(span);
-        const url = String(f.download_url || "");
-        if (url.startsWith("/api/exports/download/")) {
-          const link = document.createElement("a");
-          link.href = url;
-          link.setAttribute("download", String(f.filename || ""));
-          link.style.cssText = "color:var(--accent);text-decoration:none;font-weight:600;";
-          link.textContent = "下载";
-          chip.appendChild(link);
-        }
-        el.appendChild(chip);
-      }
-    }
-
-    function renderUploadedFiles(files) {
-      const el = document.getElementById("uploadedFiles");
-      el.innerHTML = "";
-      if (!files.length) return;
-      for (const f of files) {
-        const chip = document.createElement("div");
-        chip.className = "file-chip";
-        const span = document.createElement("span");
-        span.title = String(f.path || "");
-        span.textContent = `${f.filename} (${Math.max(1, Math.round(f.bytes / 1024))}KB)`;
-        const btn = document.createElement("button");
-        btn.textContent = "×";
-        btn.addEventListener("click", () => removeUploadedFile(f.id));
-        chip.appendChild(span);
-        chip.appendChild(btn);
-        el.appendChild(chip);
-      }
-    }
-
-    function renderKnowledgeStats(ks) {
-      const el = document.getElementById("knowledgeStats");
-      if (!el || !ks) return;
-      const docs = Number(ks.total_documents || 0);
-      const mems = Number((ks.memory && ks.memory.total_memories) || 0);
-      const kb = Math.max(0, Math.round(Number(ks.db_size_bytes || 0) / 1024));
-      el.textContent = `已索引 ${docs} 篇文档 · ${mems} 条记忆 · DB ${kb} KB`;
-    }
-
-    let memoriesReqSeq = 0;
-
-    async function fetchMemories() {
-      const el = document.getElementById("memoryList");
-      if (!el) return;
-      const reqId = ++memoriesReqSeq;
-      const res = await fetch("/api/memories?limit=20");
-      if (!res.ok || reqId !== memoriesReqSeq) return;
-      const data = await res.json();
-      if (reqId !== memoriesReqSeq) return;
-      const items = data.memories || [];
-      el.innerHTML = "";
-      if (!items.length) {
-        const empty = document.createElement("div");
-        empty.style.cssText = "font-size:12px;color:var(--muted);";
-        empty.textContent = "暂无长期记忆";
-        el.appendChild(empty);
-        return;
-      }
-      for (const m of items) {
-        const chip = document.createElement("div");
-        chip.className = "file-chip";
-        const span = document.createElement("span");
-        span.title = `[${m.category}] 重要度 ${m.importance}`;
-        const text = String(m.content || "");
-        span.textContent = `[${m.category}] ${text.length > 36 ? text.slice(0, 36) + "…" : text}`;
-        const btn = document.createElement("button");
-        btn.textContent = "×";
-        btn.addEventListener("click", () => deleteMemory(m.id));
-        chip.appendChild(span);
-        chip.appendChild(btn);
-        el.appendChild(chip);
-      }
-    }
-
-    async function addMemoryPrompt() {
-      const content = (prompt("输入要长期记住的内容（跨会话生效）：") || "").trim();
-      if (!content) return;
-      const category = (prompt("分类（preference / fact / project / decision / insight）：", "fact") || "fact").trim();
-      const res = await fetch("/api/memories", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({content, category})
-      });
-      if (res.ok) {
-        await fetchStatus();
-      } else {
-        let errMsg = "保存记忆失败";
-        try {
-          const errData = await res.json();
-          if (errData && errData.error) errMsg = errData.error;
-        } catch (_) {}
-        alert(errMsg);
-      }
-    }
-
-    async function deleteMemory(id) {
-      const res = await fetch("/api/memories/delete", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({id})
-      });
-      if (res.ok) {
-        await fetchStatus();
-      } else {
-        let errMsg = "删除记忆失败";
-        try {
-          const errData = await res.json();
-          if (errData && errData.error) errMsg = errData.error;
-        } catch (_) {}
-        alert(errMsg);
-      }
-    }
-
-    async function uploadFiles(fileList) {
-      if (!fileList || !fileList.length) return;
-      const fd = new FormData();
-      fd.append("session_id", currentSession);
-      for (const f of fileList) fd.append("file", f, f.name);
-      document.getElementById("runStatus").textContent = `正在上传并索引 ${fileList.length} 个文件...`;
-      const res = await fetch("/api/upload", { method: "POST", body: fd });
-      const data = await res.json();
-      if (data.uploaded && data.uploaded.length) {
-        renderUploadedFiles(data.uploaded_files || []);
-        const warn = (data.rejected && data.rejected.length) ? `（忽略 ${data.rejected.length} 个不支持文件）` : "";
-        document.getElementById("runStatus").textContent = `已上传并索引 ${data.uploaded.length} 个文件${warn}，可直接提问`;
-      } else {
-        document.getElementById("runStatus").textContent = `上传失败：${(data.rejected || [data.error || "未知错误"]).join("; ")}`;
-      }
-    }
-
-    async function removeUploadedFile(id) {
-      const res = await fetch("/api/uploads/remove", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({id})
-      });
-      const data = await res.json();
-      renderUploadedFiles(data.uploaded_files || []);
-      document.getElementById("runStatus").textContent = "已移除文档并刷新索引";
-    }
-
-    const dropZone = document.getElementById("dropZone");
-    const mainEl = document.querySelector("main");
-    document.getElementById("fileInput").addEventListener("change", e => {
-      uploadFiles(e.target.files);
-      e.target.value = "";
-    });
-    for (const target of [dropZone, mainEl]) {
-      target.addEventListener("dragover", e => { e.preventDefault(); target.classList.add("drag-over"); });
-      target.addEventListener("dragleave", () => target.classList.remove("drag-over"));
-      target.addEventListener("drop", e => {
-        e.preventDefault();
-        target.classList.remove("drag-over");
-        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
-          uploadFiles(e.dataTransfer.files);
-        }
-      });
-    }
-
-    const PROVIDER_DEFAULTS = {
-      deepseek: { base_url: "https://api.deepseek.com", model: "deepseek-flash" },
-      "opencode-go": { base_url: "https://opencode.ai/inference/go/v1", model: "kimi-k3" },
-      gemini: { base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash" },
-      custom: { base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
-      demo: { base_url: "", model: "demo-mock" }
-    };
-    function onProviderChange() {
-      const p = document.getElementById("cfg_provider").value;
-      const d = PROVIDER_DEFAULTS[p];
-      if (!d) return;
-      const baseEl = document.getElementById("cfg_base_url");
-      const modelEl = document.getElementById("cfg_model");
-      if (baseEl) baseEl.value = d.base_url;
-      if (modelEl) modelEl.value = d.model;
-    }
-    async function fetchModelsList() {
-      const p = document.getElementById("cfg_provider").value;
-      const b = document.getElementById("cfg_base_url").value;
-      const hint = document.getElementById("modelsHint");
-      hint.textContent = "正在拉取模型列表...";
-      try {
-        const res = await fetch(`/api/models?provider=${encodeURIComponent(p)}&base_url=${encodeURIComponent(b)}`);
-        const data = await res.json();
-        const dl = document.getElementById("modelSuggestions");
-        const list = data.models || [];
-        dl.innerHTML = "";
-        for (const m of list) {
-          const opt = document.createElement("option");
-          opt.value = String(m || "");
-          dl.appendChild(opt);
-        }
-        hint.textContent = list.length ? `已拉取 ${list.length} 个模型，点击上方输入框下拉即可选择。` : `未获取到模型：${data.error || "请先保存 API Key"}`;
-      } catch (e) {
-        hint.textContent = "拉取失败：" + e;
-      }
-    }
-
-    function escapeHtml(s) {
-      return String(s)
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
-    }
+        return files("pkm_agent").joinpath("web_assets/index.html").read_text(encoding="utf-8")
+    except Exception as exc:
+        raise FileNotFoundError("Bundled web_assets/index.html not found") from exc
 
 
+WEB_UI_HTML: str = _load_web_ui_html()
 
-    document.getElementById("queryInput").addEventListener("keydown", e => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") sendChat();
-    });
-
-    fetchStatus();
-  </script>
-</body>
-</html>
-"""
 
 
 def _detect_lan_ip() -> str:
@@ -2224,7 +1460,7 @@ async def _serve_forever(args: argparse.Namespace) -> None:
     auth_token = (args.auth_token or os.environ.get("PKM_WEB_AUTH_TOKEN", "")).strip()
     if bind_host not in {"127.0.0.1", "localhost", "::1"} and not auth_token:
         print(
-            "[pkm-agent-web] WARNING: 正在监听局域网地址且未配置 --auth-token，强烈建议设置 --auth-token 或 PKM_WEB_AUTH_TOKEN。",
+            "[pkm-agent-web] WARNING: 正在监听局域网地址且未配置 --auth-token，强烈建议设置 --auth-token（或 PKM_WEB_AUTH_TOKEN）并在使用飞书 Webhook 时配置 feishu_verification_token。",
             file=sys.stderr,
             flush=True,
         )

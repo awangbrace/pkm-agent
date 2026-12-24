@@ -35,7 +35,7 @@ from pkm_agent.web_ui import PKMWebApp, WEB_UI_HTML, WebConfigStore, _detect_lan
 
 class TestReviewFixes(unittest.IsolatedAsyncioTestCase):
     def test_version_consistency(self) -> None:
-        self.assertEqual(__version__, "0.8.2")
+        self.assertEqual(__version__, "0.8.3")
         pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
         with pyproject_path.open("rb") as fh:
             pyproject_data = tomllib.load(fh)
@@ -616,6 +616,225 @@ class TestReviewFixes(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(proc.returncode, 0, msg=f"JS syntax error:\n{proc.stderr}\n{proc.stdout}")
             finally:
                 js_path.unlink(missing_ok=True)
+
+
+
+    def test_web_assets_static_html_loaded_and_bundled(self) -> None:
+        from pkm_agent.web_ui import WEB_UI_HTML
+
+        repo_root = Path(__file__).resolve().parents[1]
+        html_path = repo_root / "src" / "pkm_agent" / "web_assets" / "index.html"
+        self.assertTrue(html_path.is_file())
+        self.assertEqual(WEB_UI_HTML, html_path.read_text(encoding="utf-8"))
+        self.assertIn("web_assets/*.html", (repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn("web_assets", (repo_root / "scripts" / "build_desktop.py").read_text(encoding="utf-8"))
+
+    async def test_config_store_parse_bool_strings(self) -> None:
+        from pkm_agent.runtime.guardrails import RiskLevel
+        from pkm_agent.web_ui import WebConfigStore, _parse_bool
+
+        self.assertFalse(_parse_bool("false"))
+        self.assertFalse(_parse_bool("0"))
+        self.assertFalse(_parse_bool("no"))
+        self.assertFalse(_parse_bool("off"))
+        self.assertTrue(_parse_bool("true"))
+        self.assertTrue(_parse_bool("1"))
+        self.assertTrue(_parse_bool(None, default=True))
+        self.assertFalse(_parse_bool(None, default=False))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WebConfigStore(Path(tmp))
+            store.update({"thinking": "false", "auto_approve_low_write": "true"})
+            raw = store.get_raw()
+            self.assertFalse(raw["thinking"])
+            self.assertTrue(raw["auto_approve_low_write"])
+            store.update({"auto_approve_low_write": "0"})
+            self.assertFalse(store.get_raw()["auto_approve_low_write"])
+
+            # Verify hand-edited string booleans in web_config.json are normalized on load
+            cfg_file = Path(tmp) / "web_config.json"
+            cfg_data = json.loads(cfg_file.read_text(encoding="utf-8"))
+            cfg_data["thinking"] = "false"
+            cfg_file.write_text(json.dumps(cfg_data), encoding="utf-8")
+            reloaded = WebConfigStore(Path(tmp))
+            self.assertIs(reloaded.get_raw()["thinking"], False)
+
+            # Verify POST /api/approvals/<id> with {"approved": "false"} rejects instead of approving
+            tmp_path = Path(tmp)
+            app = PKMWebApp(vault_dir=tmp_path / "vault", state_dir=tmp_path / "state", host="127.0.0.1", port=0)
+            host, port = await app.start_server()
+            try:
+                call = ToolCall(id="tc_1", name="write_note", arguments={"path": "a.md"})
+                approval_task = asyncio.create_task(
+                    app.approval_handler.request_approval(call, RiskLevel.HIGH_RISK, "preview")
+                )
+                await asyncio.sleep(0.05)
+                pending = app.approval_handler.list_pending()
+                self.assertEqual(len(pending), 1)
+                aid = pending[0]["approval_id"]
+
+                def _post_reject() -> tuple[int, dict]:
+                    req = urllib.request.Request(
+                        f"http://{host}:{port}/api/approvals/{aid}",
+                        data=json.dumps({"approved": "false", "feedback": "deny"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+                status, payload = await asyncio.to_thread(_post_reject)
+                self.assertEqual(status, 200)
+                self.assertTrue(payload["resolved"])
+                decision = await asyncio.wait_for(approval_task, timeout=5.0)
+                self.assertFalse(decision.approved)
+            finally:
+                await app.shutdown()
+
+    async def test_session_memory_prompt_cache_stability_and_reset(self) -> None:
+        from pkm_agent.web_ui import PKMWebApp
+
+        seen_system_prompts: list[str] = []
+
+        class _RecordingLLM:
+            async def chat(self, messages, tools=None):
+                seen_system_prompts.append(str(messages[0]["content"]))
+                return LLMResponse(content="ok")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app = PKMWebApp(vault_dir=tmp_path / "vault", state_dir=tmp_path / "state")
+            app._build_llm = lambda: _RecordingLLM()  # type: ignore[method-assign]
+            with app._open_memory_store() as ms:
+                ms.remember("初始偏好：简洁输出", category="preference", importance=5)
+
+            # Turn 1 snapshots memory summary into the session cache via _run_session_query
+            await app._run_session_query("s1", "hello 1")
+            self.assertEqual(len(seen_system_prompts), 1)
+            snap1 = seen_system_prompts[0]
+            self.assertIn("初始偏好：简洁输出", snap1)
+
+            # Mid-session DB-level write must NOT mutate cached prefix for s1
+            with app._open_memory_store() as ms:
+                ms.remember("中途新增：使用英文标题", category="preference", importance=5)
+            await app._run_session_query("s1", "hello 2")
+            self.assertEqual(len(seen_system_prompts), 2)
+            self.assertEqual(seen_system_prompts[1], snap1)
+            self.assertNotIn("中途新增：使用英文标题", seen_system_prompts[1])
+
+            # Explicit invalidation (as done on Vault switch / UI memory CRUD) refreshes next turn
+            app._invalidate_memory_prompt_cache()
+            await app._run_session_query("s1", "hello 3")
+            self.assertEqual(len(seen_system_prompts), 3)
+            self.assertIn("中途新增：使用英文标题", seen_system_prompts[2])
+
+            # Resetting session clears only that session's cached snapshot
+            app._reset_session("s1")
+            self.assertNotIn("s1", app._session_sys_memory)
+
+    def test_memory_mirror_concurrent_lock_safety(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from pkm_agent.memory import MemoryStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "knowledge.db"
+            mirror_path = tmp_path / "memory" / "MEMORY.md"
+
+            def _worker(idx: int) -> None:
+                with MemoryStore(db_path=db_path, mirror_path=mirror_path) as ms:
+                    ms.remember(f"并发记忆条目 #{idx}", category="fact", importance=3)
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                list(pool.map(_worker, range(12)))
+
+            mirror_text = mirror_path.read_text(encoding="utf-8")
+            for idx in range(12):
+                self.assertIn(f"并发记忆条目 #{idx}", mirror_text)
+            self.assertFalse((mirror_path.parent / f".{mirror_path.name}.lock").exists())
+
+    def test_feishu_card_action_uses_server_side_approval_metadata(self) -> None:
+        from pkm_agent.feishu_bot import FeishuBotBridge
+
+        async def _dummy_run(sid: str, q: str) -> str:
+            return "ok"
+
+        server_records = {
+            "apr_1": {"approval_id": "apr_1", "tool_name": "propose_git_patch", "risk": "high_risk", "preview": "real-preview"},
+            "apr_2": {"approval_id": "apr_2", "tool_name": "write_note", "risk": "low_write", "preview": ""},
+        }
+        bridge = FeishuBotBridge(
+            run_agent_fn=_dummy_run,
+            resolve_approval_fn=lambda aid, ok, fb: aid in server_records,
+            status_fn=lambda: "ok",
+            reset_session_fn=lambda sid: "ok",
+            get_config_fn=lambda: {},
+            get_approval_fn=lambda aid: server_records.get(aid),
+        )
+        # Spoofed tool_name / preview in callback payload should be overridden by server-side metadata
+        res = bridge.handle_card_action(
+            {
+                "action": "approve",
+                "approval_id": "apr_1",
+                "tool_name": "spoofed_tool",
+                "risk": "low_write",
+                "preview": "spoofed-preview",
+            }
+        )
+        card_json = json.dumps(res["card"]["data"], ensure_ascii=False)
+        self.assertIn("propose_git_patch", card_json)
+        self.assertIn("real-preview", card_json)
+        self.assertNotIn("spoofed_tool", card_json)
+        self.assertNotIn("spoofed-preview", card_json)
+
+        # Empty server-side preview MUST NOT fall back to spoofed action_value preview
+        res2 = bridge.handle_card_action(
+            {
+                "action": "approve",
+                "approval_id": "apr_2",
+                "tool_name": "spoofed_tool",
+                "risk": "low_write",
+                "preview": "spoofed-preview",
+            }
+        )
+        card_json2 = json.dumps(res2["card"]["data"], ensure_ascii=False)
+        self.assertIn("write_note", card_json2)
+        self.assertNotIn("spoofed-preview", card_json2)
+
+        # Unknown approval_id must return expired/handled notice cleanly
+        res3 = bridge.handle_card_action({"action": "approve", "approval_id": "missing"})
+        self.assertNotIn("card", res3)
+
+    def test_decoupled_read_knowledge_and_memory_stats(self) -> None:
+        from pkm_agent.mcp_server.indexer import VaultIndexer, read_knowledge_stats
+        from pkm_agent.memory import MemoryStore, read_memory_stats
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "knowledge.db"
+            # Missing DB returns clean zeroes
+            empty_doc = read_knowledge_stats(db_path)
+            empty_mem = read_memory_stats(db_path)
+            self.assertEqual(empty_doc["total_documents"], 0)
+            self.assertEqual(empty_mem["total_memories"], 0)
+
+            # Populate DB and verify read-only stats
+            vault = tmp_path / "vault"
+            vault.mkdir()
+            (vault / "note.md").write_text("# 标题\n正文内容", encoding="utf-8")
+            idx = VaultIndexer(vault_root=vault, db_path=db_path)
+            try:
+                idx.rebuild()
+            finally:
+                idx.close()
+            with MemoryStore(db_path=db_path, mirror_path=vault / "memory" / "MEMORY.md") as ms:
+                ms.remember("测试统计记忆", category="decision", importance=4)
+
+            doc_stats = read_knowledge_stats(db_path)
+            mem_stats = read_memory_stats(db_path, mirror_path=vault / "memory" / "MEMORY.md")
+            self.assertEqual(doc_stats["total_documents"], 1)
+            self.assertEqual(mem_stats["total_memories"], 1)
+            self.assertEqual(mem_stats["by_category"].get("decision"), 1)
 
 
 if __name__ == "__main__":

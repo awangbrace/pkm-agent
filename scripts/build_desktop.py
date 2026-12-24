@@ -144,6 +144,31 @@ def _verify_macos_bundle_arch(bundle_root: Path, target_arch: str) -> None:
     )
 
 
+def _resign_macos_bundle_if_needed(bundle_root: Path) -> None:
+    """Re-sign Mach-O binaries whose original signature fails strict verification (e.g. stripped frameworks)."""
+    resigned = 0
+    for item in sorted(bundle_root.rglob("*")):
+        if not item.is_file() or item.is_symlink():
+            continue
+        if not _has_macho_magic(item) or not _lipo_archs(item):
+            continue
+        cs_proc = subprocess.run(
+            ["codesign", "--verify", "--strict", str(item)],
+            capture_output=True,
+            text=True,
+        )
+        if cs_proc.returncode == 0:
+            continue
+        subprocess.run(
+            ["codesign", "--force", "--sign", "-", "--timestamp=none", str(item)],
+            check=True,
+        )
+        resigned += 1
+        print(f"[build] Re-signed Mach-O (ad-hoc): {item.relative_to(bundle_root)}", flush=True)
+    if resigned:
+        print(f"[build] Re-signed {resigned} Mach-O binary(ies) with ad-hoc signature", flush=True)
+
+
 def _build_bundle(dist_dir: Path, work_dir: Path, target_arch: str | None = None) -> Path:
     sep = os.pathsep
     cmd = [
@@ -169,6 +194,8 @@ def _build_bundle(dist_dir: Path, work_dir: Path, target_arch: str | None = None
         f"{REPO_ROOT / 'prompts'}{sep}prompts",
         "--add-data",
         f"{REPO_ROOT / 'templates'}{sep}templates",
+        "--add-data",
+        f"{SRC_DIR / 'pkm_agent' / 'web_assets'}{sep}pkm_agent/web_assets",
         "--collect-data",
         "docx",
         "--collect-data",
@@ -190,6 +217,8 @@ def _build_bundle(dist_dir: Path, work_dir: Path, target_arch: str | None = None
     bundle_root = dist_dir / "pkm-agent"
     if not bundle_root.is_dir():
         raise RuntimeError(f"Expected PyInstaller output directory missing: {bundle_root}")
+    if sys.platform == "darwin":
+        _resign_macos_bundle_if_needed(bundle_root)
     return bundle_root
 
 
@@ -209,7 +238,7 @@ def _run_smoke_tests(bundle_root: Path, version: str, target_arch: str | None = 
     for tpl_name in ("reference.docx", "slides_master.pptx"):
         if not list(bundle_root.rglob(tpl_name)):
             raise RuntimeError(f"Bundled template missing in {bundle_root}: {tpl_name}")
-    for marker_name in ("SKILL.md", "curate.md"):
+    for marker_name in ("SKILL.md", "curate.md", "index.html"):
         if not list(bundle_root.rglob(marker_name)):
             raise RuntimeError(f"Bundled resource missing in {bundle_root}: {marker_name}")
     print("[smoke] Bundled templates/skills/prompts OK", flush=True)

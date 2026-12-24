@@ -227,6 +227,7 @@ class FeishuBotBridge:
         send_file_fn: Callable[[str, str, Path], Awaitable[None]] | None = None,
         send_card_fn: Callable[[str, str, dict[str, Any]], Awaitable[None]] | None = None,
         exports_snapshot_fn: Callable[[], dict[Path, float]] | None = None,
+        get_approval_fn: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> None:
         self._run_agent_fn = run_agent_fn
         self._resolve_approval_fn = resolve_approval_fn
@@ -239,6 +240,7 @@ class FeishuBotBridge:
         self._custom_send_file_fn = send_file_fn
         self._custom_send_card_fn = send_card_fn
         self._exports_snapshot_fn = exports_snapshot_fn
+        self._get_approval_fn = get_approval_fn
 
         self._seen_keys: set[str] = set()
         self._seen_order: deque[str] = deque()
@@ -328,12 +330,24 @@ class FeishuBotBridge:
         """Resolve HITL approval from a Feishu interactive card button click and return toast + updated card."""
         action = str(action_value.get("action") or "").strip().lower()
         approval_id = str(action_value.get("approval_id") or "").strip()
-        tool_name = str(action_value.get("tool_name") or "tool")
-        risk = str(action_value.get("risk") or "high_risk")
-        preview = str(action_value.get("preview") or "")
 
         if not approval_id or action not in {"approve", "reject"}:
             return {"toast": {"type": "warning", "content": "无效的审批卡片操作"}}
+
+        if self._get_approval_fn is not None:
+            server_meta = self._get_approval_fn(approval_id)
+            if server_meta is not None:
+                tool_name = str(server_meta.get("tool_name") or "tool")
+                risk = str(server_meta.get("risk") or "high_risk")
+                preview = str(server_meta.get("preview") or "")
+            else:
+                tool_name = "tool"
+                risk = "high_risk"
+                preview = ""
+        else:
+            tool_name = str(action_value.get("tool_name") or "tool")
+            risk = str(action_value.get("risk") or "high_risk")
+            preview = str(action_value.get("preview") or "")
 
         approved = action == "approve"
         reason = "" if approved else "飞书交互卡片拒绝执行该写操作。"

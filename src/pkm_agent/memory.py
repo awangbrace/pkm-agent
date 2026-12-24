@@ -11,6 +11,7 @@ Design goals:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -18,7 +19,9 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any
+import tempfile
+import threading
+from typing import Any, Iterator
 import uuid
 
 
@@ -31,6 +34,8 @@ VALID_MEMORY_CATEGORIES: tuple[str, ...] = (
 )
 
 _MEMORY_COMMENT_RE = re.compile(r"<!--\s*mem:(\{(?:(?!-->).)*\})\s*-->\s*$")
+_MIRROR_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_MIRROR_THREAD_LOCKS_GUARD = threading.Lock()
 
 
 def _utc_now_iso() -> str:
@@ -72,6 +77,71 @@ def _normalize_tags(tags: list[str] | str | None) -> list[str]:
     return result
 
 
+def _get_mirror_thread_lock(resolved_key: str) -> threading.Lock:
+    with _MIRROR_THREAD_LOCKS_GUARD:
+        lock = _MIRROR_THREAD_LOCKS.get(resolved_key)
+        if lock is None:
+            lock = threading.Lock()
+            _MIRROR_THREAD_LOCKS[resolved_key] = lock
+        return lock
+
+
+@contextmanager
+def _mirror_file_lock(mirror_path: Path) -> Iterator[None]:
+    """Cross-thread and cross-process exclusive lock guarding MEMORY.md mirror reads/writes."""
+    mirror_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved = mirror_path.resolve()
+    resolved_key = str(resolved)
+    thread_lock = _get_mirror_thread_lock(resolved_key)
+
+    lock_dir = Path(tempfile.gettempdir()) / "pkm-agent-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(resolved_key.encode("utf-8")).hexdigest()[:32]
+    lock_path = lock_dir / f"mirror-{digest}.lock"
+
+    with thread_lock:
+        fh = lock_path.open("a+b")
+        locked = False
+        try:
+            if os.name == "nt":
+                try:
+                    import msvcrt
+
+                    fh.seek(0, os.SEEK_END)
+                    if fh.tell() == 0:
+                        fh.write(b"0")
+                        fh.flush()
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                    locked = True
+                except OSError:
+                    locked = False
+            else:
+                try:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                    locked = True
+                except OSError:
+                    locked = False
+            yield
+        finally:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            fh.close()
+
+
 class MemoryStore:
     """Persistent cross-session memory backed by SQLite FTS5 and a lossless Markdown mirror."""
 
@@ -84,11 +154,11 @@ class MemoryStore:
         self.mirror_path: Path | None = Path(mirror_path).resolve() if mirror_path is not None else None
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path)
+        self.conn = sqlite3.connect(self.db_path, timeout=5.0)
         self.conn.row_factory = sqlite3.Row
         if self.db_path != ":memory:":
-            self.conn.execute("PRAGMA journal_mode=WAL;")
             self.conn.execute("PRAGMA busy_timeout=5000;")
+            self.conn.execute("PRAGMA journal_mode=WAL;")
         self._init_schema()
         if self.mirror_path is not None:
             cur_mirror = str(self.mirror_path)
@@ -364,6 +434,11 @@ class MemoryStore:
     def _write_markdown_mirror(self) -> None:
         if self.mirror_path is None:
             return
+        with _mirror_file_lock(self.mirror_path):
+            self._write_markdown_mirror_locked()
+
+    def _write_markdown_mirror_locked(self) -> None:
+        assert self.mirror_path is not None
         rows = self.conn.execute(
             "SELECT * FROM memories ORDER BY category ASC, importance DESC, updated_at DESC, id ASC"
         ).fetchall()
@@ -428,7 +503,10 @@ class MemoryStore:
     def sync_from_markdown(self) -> int:
         if self.mirror_path is None or not self.mirror_path.is_file():
             return 0
-        raw_text = self.mirror_path.read_text(encoding="utf-8", errors="replace")
+        with _mirror_file_lock(self.mirror_path):
+            if not self.mirror_path.is_file():
+                return 0
+            raw_text = self.mirror_path.read_text(encoding="utf-8", errors="replace")
         cur_cat = "fact"
         loaded = 0
         now_iso = _utc_now_iso()
@@ -490,3 +568,47 @@ class MemoryStore:
 
         self.conn.commit()
         return loaded
+
+
+def read_memory_stats(
+    db_path: Path | str,
+    mirror_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Read-only summary of persisted memories without opening a write connection."""
+    stats: dict[str, Any] = {
+        "total_memories": 0,
+        "by_category": {},
+        "mirror_path": str(mirror_path) if mirror_path is not None else "",
+    }
+    db_file = Path(db_path)
+    if not db_file.is_file():
+        return stats
+
+    conn: sqlite3.Connection | None = None
+    try:
+        ro_uri = f"{db_file.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(ro_uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
+        has_mem = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+        ).fetchone()
+        if has_mem:
+            mt_row = conn.execute("SELECT COUNT(*) AS cnt FROM memories").fetchone()
+            stats["total_memories"] = int(mt_row["cnt"]) if mt_row else 0
+            by_cat: dict[str, int] = {}
+            for row in conn.execute(
+                "SELECT category, COUNT(*) AS cnt FROM memories "
+                "GROUP BY category ORDER BY cnt DESC, category ASC"
+            ).fetchall():
+                by_cat[str(row["category"])] = int(row["cnt"])
+            stats["by_category"] = by_cat
+    except sqlite3.Error as exc:
+        stats["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return stats

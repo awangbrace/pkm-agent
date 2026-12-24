@@ -2,6 +2,18 @@
 
 All notable changes to `pkm-agent` are documented in this file.
 
+## [0.8.3] - 2026-12-24
+
+### Added
+- **外置静态 Web UI 模板**：将 `WEB_UI_HTML` 拆分为 `src/pkm_agent/web_assets/index.html`，同步配置 `pyproject.toml` `package-data`、PyInstaller `--add-data` 与 smoke 检查，并保留 `WEB_UI_HTML` 模块级导出兼容源码、wheel 与冻结态加载。
+- **解耦只读统计接口**：从 `web_ui.py` 抽离 `read_knowledge_stats()`（`indexer.py`）与 `read_memory_stats()`（`memory.py`），统一使用 `mode=ro` + `timeout=5.0` + `PRAGMA busy_timeout=5000;`。
+
+### Fixed
+- **加固并发锁与 SQLite 初始化顺序**：`VaultIndexer` 与 `MemoryStore` 在 `PRAGMA journal_mode=WAL;` 之前先设置 `timeout=5.0` 与 `busy_timeout=5000`；`_mirror_file_lock` 改用同进程按路径 `threading.Lock` + 系统临时目录哈希锁文件（不再在用户 Vault 生成 `.MEMORY.md.lock` 污染 Git），并修复 Windows `msvcrt.locking` 竞态与未加锁误解锁问题。
+- **修复会话记忆前缀缓存失效与容量限制**：`_session_sys_memory` 在切换 Vault（`_sync_pkm_server`）、Web UI 增删记忆（`POST /api/memories`、`POST /api/memories/delete`）、重置与分叉会话时及时失效，并限制最大缓存 256 个会话。
+- **加固飞书审批卡片与布尔参数校验**：`FeishuBotBridge.handle_card_action()` 配置 `get_approval_fn` 时仅信任服务端 `server_meta`（即使字段为空字符串也不再回退 `action_value`）；`_parse_bool()` 正确处理 `None`，并在 `WebConfigStore` 加载/更新、`POST /api/approvals/<id>`、`POST /api/chat` 与 `POST /api/feishu/quick-setup` 全链路统一使用。
+- **修复 macOS 桌面包 `Python.framework` 签名校验失败**：`scripts/build_desktop.py` 在打包后自动检测并 ad-hoc 重签名因剥离资源导致签名失效的 Mach-O 二进制，打通 Intel (`x64`) 与原生 Apple Silicon M1–M4 (`arm64`) 全平台发布流程。
+
 ## [0.8.2] - 2026-12-24
 
 ### Fixed

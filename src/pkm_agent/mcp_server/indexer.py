@@ -90,11 +90,11 @@ class VaultIndexer:
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path)
+        self.conn = sqlite3.connect(self.db_path, timeout=5.0)
         self.conn.row_factory = sqlite3.Row
         if self.db_path != ":memory:":
-            self.conn.execute("PRAGMA journal_mode=WAL;")
             self.conn.execute("PRAGMA busy_timeout=5000;")
+            self.conn.execute("PRAGMA journal_mode=WAL;")
 
         self._ephemeral_memory_store: Any = None
         self._file_snapshot: dict[str, tuple[int, int, str]] = {}
@@ -619,3 +619,67 @@ class VaultIndexer:
         if parsed.warnings:
             header += "\n> Warnings: " + "; ".join(parsed.warnings) + "\n"
         return f"{header}\n{parsed.body}".strip()
+
+
+def read_knowledge_stats(db_path: Path | str) -> dict[str, Any]:
+    """Read-only summary of indexed documents in knowledge.db without schema leakage."""
+    db_file = Path(db_path)
+    doc_stats: dict[str, Any] = {
+        "total_documents": 0,
+        "by_format": {},
+        "by_domain": {},
+        "by_status": {},
+        "by_source": {},
+        "duplicate_groups": 0,
+        "db_path": str(db_file),
+        "db_size_bytes": _db_total_size_bytes(str(db_file)),
+    }
+    if not db_file.is_file():
+        return doc_stats
+
+    conn: sqlite3.Connection | None = None
+    try:
+        ro_uri = f"{db_file.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(ro_uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
+
+        has_notes = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notes_meta'"
+        ).fetchone()
+        if has_notes:
+            total_row = conn.execute("SELECT COUNT(*) AS cnt FROM notes_meta").fetchone()
+            doc_stats["total_documents"] = int(total_row["cnt"]) if total_row else 0
+            for key, col in (
+                ("by_format", "format"),
+                ("by_domain", "domain"),
+                ("by_status", "status"),
+                ("by_source", "source_type"),
+            ):
+                try:
+                    rows = conn.execute(
+                        f"SELECT {col} AS k, COUNT(*) AS cnt FROM notes_meta "
+                        f"GROUP BY {col} ORDER BY cnt DESC, k ASC"
+                    ).fetchall()
+                    doc_stats[key] = {str(r["k"]): int(r["cnt"]) for r in rows}
+                except sqlite3.OperationalError:
+                    pass
+            try:
+                dup_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM ("
+                    "  SELECT content_hash FROM notes_meta WHERE content_hash != '' "
+                    "  GROUP BY content_hash HAVING COUNT(*) > 1"
+                    ")"
+                ).fetchone()
+                doc_stats["duplicate_groups"] = int(dup_row["cnt"]) if dup_row else 0
+            except sqlite3.OperationalError:
+                pass
+    except sqlite3.Error as exc:
+        doc_stats["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return doc_stats
