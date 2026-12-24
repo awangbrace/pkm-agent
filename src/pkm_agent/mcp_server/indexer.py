@@ -22,6 +22,11 @@ from pkm_agent.mcp_server.parser import (
     parse_document,
     parse_frontmatter,
 )
+from pkm_agent.memory import (
+    _enable_wal_mode,
+    _get_mirror_thread_lock,
+    _run_sqlite_init_with_retry,
+)
 
 
 __all__ = ["NoteRecord", "VaultIndexer", "parse_frontmatter"]
@@ -92,16 +97,23 @@ class VaultIndexer:
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.db_path, timeout=5.0)
         self.conn.row_factory = sqlite3.Row
-        if self.db_path != ":memory:":
-            self.conn.execute("PRAGMA busy_timeout=5000;")
-            self.conn.execute("PRAGMA journal_mode=WAL;")
-
         self._ephemeral_memory_store: Any = None
         self._file_snapshot: dict[str, tuple[int, int, str]] = {}
         self._virtual_files: dict[str, Path] = {}
-        self._init_schema()
-        self._load_snapshot_from_db()
-        self.ensure_fresh()
+        try:
+            if self.db_path != ":memory:":
+                db_lock = _get_mirror_thread_lock(f"db:{Path(self.db_path).resolve()}")
+                with db_lock:
+                    self.conn.execute("PRAGMA busy_timeout=5000;")
+                    _run_sqlite_init_with_retry(lambda: _enable_wal_mode(self.conn))
+                    _run_sqlite_init_with_retry(self._init_schema)
+            else:
+                self._init_schema()
+            self._load_snapshot_from_db()
+            self.ensure_fresh()
+        except Exception:
+            self.close()
+            raise
 
     def close(self) -> None:
         if self._ephemeral_memory_store is not None:

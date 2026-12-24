@@ -21,7 +21,8 @@ import re
 import sqlite3
 import tempfile
 import threading
-from typing import Any, Iterator
+import time
+from typing import Any, Callable, Iterator
 import uuid
 
 
@@ -142,6 +143,28 @@ def _mirror_file_lock(mirror_path: Path) -> Iterator[None]:
             fh.close()
 
 
+def _run_sqlite_init_with_retry(fn: Callable[[], None], retries: int = 15) -> None:
+    """Retry transient SQLite locked/busy errors during concurrent DB initialization."""
+    for attempt in range(retries):
+        try:
+            fn()
+            return
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if ("locked" in msg or "busy" in msg) and attempt + 1 < retries:
+                time.sleep(0.02 * (attempt + 1))
+                continue
+            raise
+
+
+def _enable_wal_mode(conn: sqlite3.Connection) -> None:
+    """Switch SQLite connection to WAL only if not already in WAL mode."""
+    row = conn.execute("PRAGMA journal_mode;").fetchone()
+    if row is not None and str(row[0]).lower() == "wal":
+        return
+    conn.execute("PRAGMA journal_mode=WAL;")
+
+
 class MemoryStore:
     """Persistent cross-session memory backed by SQLite FTS5 and a lossless Markdown mirror."""
 
@@ -156,26 +179,42 @@ class MemoryStore:
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.db_path, timeout=5.0)
         self.conn.row_factory = sqlite3.Row
-        if self.db_path != ":memory:":
-            self.conn.execute("PRAGMA busy_timeout=5000;")
-            self.conn.execute("PRAGMA journal_mode=WAL;")
-        self._init_schema()
-        if self.mirror_path is not None:
-            cur_mirror = str(self.mirror_path)
-            meta_row = self.conn.execute(
-                "SELECT value FROM schema_meta WHERE key = 'memory_mirror_path'"
-            ).fetchone()
-            stored_mirror = str(meta_row["value"]) if meta_row is not None else ""
-            if self._count_rows() == 0 and self.mirror_path.is_file():
-                self.sync_from_markdown()
-            elif stored_mirror and stored_mirror != cur_mirror and self.mirror_path.is_file():
-                self.sync_from_markdown()
-            if stored_mirror != cur_mirror:
+        try:
+            if self.db_path != ":memory:":
+                db_lock = _get_mirror_thread_lock(f"db:{Path(self.db_path).resolve()}")
+                with db_lock:
+                    self.conn.execute("PRAGMA busy_timeout=5000;")
+                    _run_sqlite_init_with_retry(lambda: _enable_wal_mode(self.conn))
+                    _run_sqlite_init_with_retry(self._init_schema)
+                    self._sync_mirror_metadata()
+            else:
+                self._init_schema()
+                self._sync_mirror_metadata()
+        except Exception:
+            self.close()
+            raise
+
+    def _sync_mirror_metadata(self) -> None:
+        if self.mirror_path is None:
+            return
+        cur_mirror = str(self.mirror_path)
+        meta_row = self.conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'memory_mirror_path'"
+        ).fetchone()
+        stored_mirror = str(meta_row["value"]) if meta_row is not None else ""
+        if self._count_rows() == 0 and self.mirror_path.is_file():
+            self.sync_from_markdown()
+        elif stored_mirror and stored_mirror != cur_mirror and self.mirror_path.is_file():
+            self.sync_from_markdown()
+        if stored_mirror != cur_mirror:
+            def _upsert_meta() -> None:
                 self.conn.execute(
                     "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('memory_mirror_path', ?)",
                     (cur_mirror,),
                 )
                 self.conn.commit()
+
+            _run_sqlite_init_with_retry(_upsert_meta)
 
     def __enter__(self) -> MemoryStore:
         return self
