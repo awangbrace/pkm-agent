@@ -5,7 +5,7 @@ Key decoupling guarantees:
 - Unified `LLMClient` Protocol returning normalized `LLMResponse`.
 - Per-provider payload sanitization: strips DeepSeek-only `reasoning_content` / `thinking`
   when calling Gemini, OpenCode Go, or Custom endpoints so mid-session provider switching never 400s.
-- OpenCode Go compliance: sends custom `User-Agent: pkm-agent/0.7.1` and stable `x-opencode-session`.
+- OpenCode Go compliance: sends custom `User-Agent: pkm-agent/<version>` and stable `x-opencode-session`.
 - `register_llm_provider()` extension hook reserved for future non-OpenAI native adapters.
 """
 

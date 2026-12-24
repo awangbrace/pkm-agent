@@ -1,4 +1,4 @@
-# pkm-agent (v0.7.1)
+# pkm-agent (v0.8.0)
 
 轻量级、纯 Python 3.11+ 标准库（核心零外部依赖）的**数据源无关**个人知识库通用 Agent。不绑定 WizNote，支持任意本地文件夹、零散文件列表、浏览器拖拽上传或纯飞书云文档模式，完整跑通 **多源多格式解析 → Agent Loop → Context Engineering → MCP 工具沙箱 → 树状 JSONL 会话 → HITL 安全护栏 → 本地 Web 工作台（热配置 / 拖拽上传 / 成品下载）→ 飞书长连接机器人 → 渐进式 `SKILL.md` → 离线黄金集评测 → 多格式文档导出**。
 

@@ -2,7 +2,7 @@
 
 All notable changes to `pkm-agent` are documented in this file.
 
-## [Unreleased]
+## [0.8.0] - 2026-12-24
 
 ### Added
 - **Phase 1 — 持久化本地知识库（`knowledge.db`）**：`VaultIndexer` 支持 SQLite WAL + FTS5 schema v3 持久化索引，冷启动跳过未变更文件解析，记录 `mtime_ns`、`file_size`、`content_hash`（整文件 SHA-256）、`body_hash`（归一化正文 SHA-256）、`source_type` 与 `indexed_at`，并追踪 `indexer_vault_root` 防止切换知识库时产生跨库脏缓存；显式排除 `memory/MEMORY.md` 防止自索引污染；`db_size_bytes` 计入主库与 `-wal`/`-shm` 总大小。
@@ -15,7 +15,12 @@ All notable changes to `pkm-agent` are documented in this file.
 - 修复 `save_knowledge` 在 `overwrite=False` 时同名不同内容文件被静默覆盖的问题。
 - 修复 `MEMORY.md` 镜像往返解析中 `\r\n`、`<!--`、`-->` 导致的截断、非原子写入风险、脏元数据崩溃以及 `content_hash` 冲突时的 `memories_fts` 孤儿行残留。
 - 修复 `handle_tool_call` 在 LLM 传入 JSON `null` 可选参数时生成 `"None"` 路径或触发 `TypeError` 的问题，并在 `:memory:` 模式下复用会话级 `MemoryStore`。
+- 修复 `cli.py` 中 `create_llm_client` 调用错误、`FeishuLongConnectionRunner` 状态停留在 `starting`、`SessionTree` 分叉/压缩持久化及 `AgentLoop` 预算耗尽时的悬挂 `tool_calls` 问题。
 - 更新 `cli.py` `--auto-approve-drafts` 帮助说明及 `docs/ARCHITECTURE.md` 架构文档以匹配 9 工具与持久化知识库设计。
+
+### Security
+- 收紧 `GET /api/models` 服务商 API Key 隔离（切换下拉框时不跨 provider 泄漏已保存密钥）及 `base_url` 校验。
+- 加固 Web HTTP 请求头/请求体解析限制、配置文件 `0600` 原子写入、OOXML ZIP 炸弹解压大小限制与 HTML 链接协议过滤。
 
 ## [0.7.1] - 2026-12-24
 

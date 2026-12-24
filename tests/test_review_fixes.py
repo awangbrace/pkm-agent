@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import unittest
 import urllib.error
 import urllib.request
@@ -32,7 +33,11 @@ from pkm_agent.web_ui import PKMWebApp, WebConfigStore, _detect_lan_ip
 
 class TestReviewFixes(unittest.IsolatedAsyncioTestCase):
     def test_version_consistency(self) -> None:
-        self.assertEqual(__version__, "0.7.1")
+        self.assertEqual(__version__, "0.8.0")
+        pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        with pyproject_path.open("rb") as fh:
+            pyproject_data = tomllib.load(fh)
+        self.assertEqual(pyproject_data["project"]["version"], __version__)
         self.assertEqual(CLIENT_USER_AGENT, f"pkm-agent/{__version__}")
         self.assertEqual(pkm_server.SERVER_INFO["version"], __version__)
         self.assertEqual(feishu_server.SERVER_INFO["version"], __version__)
