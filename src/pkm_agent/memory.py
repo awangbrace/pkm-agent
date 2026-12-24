@@ -14,6 +14,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -29,7 +30,7 @@ VALID_MEMORY_CATEGORIES: tuple[str, ...] = (
     "insight",
 )
 
-_MEMORY_COMMENT_RE = re.compile(r"<!--\s*mem:(\{.*?\})\s*-->\s*$")
+_MEMORY_COMMENT_RE = re.compile(r"<!--\s*mem:(\{(?:(?!-->).)*\})\s*-->\s*$")
 
 
 def _utc_now_iso() -> str:
@@ -40,13 +41,29 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _safe_importance(value: Any, default: int = 3) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return max(1, min(int(value), 5))
+    except (TypeError, ValueError):
+        return default
+
+
 def _normalize_tags(tags: list[str] | str | None) -> list[str]:
     if not tags:
         return []
-    raw_items = [tags] if isinstance(tags, str) else list(tags)
+    if isinstance(tags, str):
+        raw_items: list[Any] = [tags]
+    elif isinstance(tags, (list, tuple, set)):
+        raw_items = list(tags)
+    else:
+        return []
     seen: set[str] = set()
     result: list[str] = []
     for item in raw_items:
+        if item is None or isinstance(item, (dict, list, tuple, set)):
+            continue
         for part in str(item).split(","):
             clean = part.strip()
             if clean and clean not in seen:
@@ -73,8 +90,22 @@ class MemoryStore:
             self.conn.execute("PRAGMA journal_mode=WAL;")
             self.conn.execute("PRAGMA busy_timeout=5000;")
         self._init_schema()
-        if self._count_rows() == 0 and self.mirror_path is not None and self.mirror_path.is_file():
-            self.sync_from_markdown()
+        if self.mirror_path is not None:
+            cur_mirror = str(self.mirror_path)
+            meta_row = self.conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'memory_mirror_path'"
+            ).fetchone()
+            stored_mirror = str(meta_row["value"]) if meta_row is not None else ""
+            if self._count_rows() == 0 and self.mirror_path.is_file():
+                self.sync_from_markdown()
+            elif stored_mirror and stored_mirror != cur_mirror and self.mirror_path.is_file():
+                self.sync_from_markdown()
+            if stored_mirror != cur_mirror:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('memory_mirror_path', ?)",
+                    (cur_mirror,),
+                )
+                self.conn.commit()
 
     def __enter__(self) -> MemoryStore:
         return self
@@ -90,6 +121,14 @@ class MemoryStore:
 
     def _init_schema(self) -> None:
         cur = self.conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS memories (
@@ -164,7 +203,9 @@ class MemoryStore:
         norm_cat = str(category or "fact").strip().lower()
         if norm_cat not in VALID_MEMORY_CATEGORIES:
             norm_cat = "fact"
-        clamped_imp = max(1, min(int(importance), 5))
+        if isinstance(importance, bool):
+            raise ValueError("importance must be an integer")
+        clamped_imp = _safe_importance(importance, default=3)
         new_tags = _normalize_tags(tags)
         clean_source = str(source or "").strip()
         content_hash = self._compute_hash(norm_cat, clean_content)
@@ -351,7 +392,7 @@ class MemoryStore:
             lines.append(f"## {cat}")
             lines.append("")
             for it in cat_items:
-                display = it["content"].replace("\n", " / ")
+                display = re.sub(r"\r\n|\r|\n", " / ", it["content"]).replace("<!--", "< !--").replace("-->", "-- >")
                 meta_payload: dict[str, Any] = {
                     "id": it["id"],
                     "category": it["category"],
@@ -361,14 +402,28 @@ class MemoryStore:
                     "created_at": it["created_at"],
                     "updated_at": it["updated_at"],
                 }
-                if "\n" in it["content"] or " / " in it["content"]:
+                if any(tok in it["content"] for tok in ("\n", "\r", " / ", "<!--", "-->")):
                     meta_payload["content"] = it["content"]
-                comment = json.dumps(meta_payload, ensure_ascii=False, separators=(",", ":"))
+                comment = (
+                    json.dumps(meta_payload, ensure_ascii=False, separators=(",", ":"))
+                    .replace("<!--", "\\u003c!--")
+                    .replace("-->", "--\\u003e")
+                )
                 lines.append(f"- {display} <!-- mem:{comment} -->")
             lines.append("")
 
         self.mirror_path.parent.mkdir(parents=True, exist_ok=True)
-        self.mirror_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        rendered = "\n".join(lines).rstrip() + "\n"
+        tmp_file = self.mirror_path.parent / f".{self.mirror_path.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            tmp_file.write_text(rendered, encoding="utf-8")
+            os.replace(tmp_file, self.mirror_path)
+        except Exception:
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def sync_from_markdown(self) -> int:
         if self.mirror_path is None or not self.mirror_path.is_file():
@@ -406,14 +461,21 @@ class MemoryStore:
             category = str(meta.get("category") or cur_cat).strip().lower()
             if category not in VALID_MEMORY_CATEGORIES:
                 category = "fact"
-            tags = _normalize_tags(meta.get("tags") or [])
+            tags = _normalize_tags(meta.get("tags"))
             tags_str = ", ".join(tags)
             source = str(meta.get("source") or "").strip()
-            importance = max(1, min(int(meta.get("importance") or 3), 5))
+            importance = _safe_importance(meta.get("importance"), default=3)
             content_hash = self._compute_hash(category, content)
             mem_id = str(meta.get("id") or f"mem_{uuid.uuid4().hex[:8]}")
             created_at = str(meta.get("created_at") or now_iso)
             updated_at = str(meta.get("updated_at") or created_at)
+
+            prev_row = cur.execute(
+                "SELECT id FROM memories WHERE content_hash = ?",
+                (content_hash,),
+            ).fetchone()
+            if prev_row is not None and str(prev_row["id"]) != mem_id:
+                cur.execute("DELETE FROM memories_fts WHERE id = ?", (str(prev_row["id"]),))
 
             cur.execute(
                 """

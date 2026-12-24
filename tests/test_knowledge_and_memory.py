@@ -335,6 +335,280 @@ class TestKnowledgeAndMemory(unittest.IsolatedAsyncioTestCase):
             finally:
                 await app.shutdown()
 
+    def test_save_knowledge_filename_collision_body_hash_and_invalid_tags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            db_file = root / "state" / "knowledge.db"
+            indexer = VaultIndexer(vault_root=None, db_path=db_file, workspace_root=ws)
+            try:
+                t1, e1 = handle_tool_call(
+                    indexer,
+                    "save_knowledge",
+                    {
+                        "title": "碰撞测试",
+                        "domain": "notes",
+                        "filename": "same_name.md",
+                        "content": "原始内容_Alpha_111\n",
+                        "tags": ["alpha"],
+                    },
+                )
+                self.assertFalse(e1, t1)
+                r1 = json.loads(t1)
+                self.assertEqual(r1["status"], "saved")
+
+                # O(1) index lookup directly matches normalized body_hash even though file has frontmatter
+                hits = indexer.find_by_hash(r1["content_hash"])
+                self.assertTrue(any(h["rel_path"] == r1["rel_path"] for h in hits), hits)
+
+                # Same filename, different content, overwrite=False -> exists_skipped (must NOT overwrite)
+                t2, e2 = handle_tool_call(
+                    indexer,
+                    "save_knowledge",
+                    {
+                        "title": "碰撞测试新版本",
+                        "domain": "notes",
+                        "filename": "same_name.md",
+                        "content": "新内容_Beta_222\n",
+                        "overwrite": False,
+                    },
+                )
+                self.assertFalse(e2, t2)
+                r2 = json.loads(t2)
+                self.assertEqual(r2["status"], "exists_skipped")
+                self.assertEqual(r2["existing_path"], r1["rel_path"])
+                self.assertIn("原始内容_Alpha_111", (ws / r1["rel_path"]).read_text(encoding="utf-8"))
+
+                # overwrite=True replaces existing file
+                t3, e3 = handle_tool_call(
+                    indexer,
+                    "save_knowledge",
+                    {
+                        "title": "碰撞测试新版本",
+                        "domain": "notes",
+                        "filename": "same_name.md",
+                        "content": "新内容_Beta_222\n",
+                        "overwrite": True,
+                    },
+                )
+                self.assertFalse(e3, t3)
+                self.assertEqual(json.loads(t3)["status"], "saved")
+                self.assertIn("新内容_Beta_222", (ws / r1["rel_path"]).read_text(encoding="utf-8"))
+
+                # Invalid tags type -> tool error
+                t4, e4 = handle_tool_call(
+                    indexer,
+                    "save_knowledge",
+                    {
+                        "title": "非法标签",
+                        "content": "一些内容\n",
+                        "tags": 123,
+                    },
+                )
+                self.assertTrue(e4)
+                self.assertIn("tags", t4)
+            finally:
+                indexer.close()
+
+    def test_memory_store_special_chars_malformed_meta_and_fts_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_file = root / "state" / "knowledge.db"
+            mirror = root / "ws" / "memory" / "MEMORY.md"
+
+            special_items = [
+                ("line1\r\nline2", "fact"),
+                ("A --> B", "decision"),
+                ('fake comment <!-- mem:{"fake":1} --> end', "insight"),
+            ]
+            with MemoryStore(db_path=db_file, mirror_path=mirror) as ms:
+                for text, cat in special_items:
+                    res = ms.remember(text, category=cat, tags=["edge"], importance=4)
+                    self.assertEqual(res["status"], "remembered")
+
+            # Remove DB and rebuild strictly from MEMORY.md
+            db_file.unlink()
+            for suffix in ("-wal", "-shm"):
+                p = Path(str(db_file) + suffix)
+                if p.exists():
+                    p.unlink()
+
+            with MemoryStore(db_path=db_file, mirror_path=mirror) as ms_rebuilt:
+                rebuilt = {(m["category"], m["content"]) for m in ms_rebuilt.recall(limit=20)}
+                for text, cat in special_items:
+                    self.assertIn((cat, text), rebuilt)
+
+            # Malformed metadata & content_hash collision in MEMORY.md
+            db_file.unlink()
+            for suffix in ("-wal", "-shm"):
+                p = Path(str(db_file) + suffix)
+                if p.exists():
+                    p.unlink()
+            mirror.write_text(
+                "\n".join(
+                    [
+                        "## fact",
+                        '- 脏元数据测试 <!-- mem:{"id":"mem_old1","importance":"high","tags":123} -->',
+                        '- 脏元数据测试 <!-- mem:{"id":"mem_new2","importance":5,"tags":["ok"]} -->',
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with MemoryStore(db_path=db_file, mirror_path=mirror) as ms_dirty:
+                mem_cnt = ms_dirty.conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+                fts_cnt = ms_dirty.conn.execute("SELECT COUNT(*) FROM memories_fts").fetchone()[0]
+                self.assertEqual(mem_cnt, 1)
+                self.assertEqual(fts_cnt, 1)
+                row = ms_dirty.recall(limit=5)[0]
+                self.assertEqual(row["id"], "mem_new2")
+                self.assertEqual(row["tags"], ["ok"])
+
+    def test_cross_vault_isolation_and_memory_mirror_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_file = root / "state" / "knowledge.db"
+            vault_a = root / "vault_a"
+            vault_b = root / "vault_b"
+            (vault_a / "memory").mkdir(parents=True)
+            (vault_b / "memory").mkdir(parents=True)
+            (vault_a / "doc_a.md").write_text("# Doc A\n\nVaultAToken\n", encoding="utf-8")
+            (vault_b / "doc_b.md").write_text("# Doc B\n\nVaultBToken\n", encoding="utf-8")
+
+            # Seed vault_a memory mirror and vault_b memory mirror separately
+            with MemoryStore(db_path=db_file, mirror_path=vault_a / "memory" / "MEMORY.md") as ms_a:
+                ms_a.remember("Vault A 记忆", category="project", tags=["a"])
+            (vault_b / "memory" / "MEMORY.md").write_text(
+                '## project\n\n- Vault B 既有记忆 <!-- mem:{"id":"mem_vb1","category":"project","tags":["b"],"importance":4} -->\n',
+                encoding="utf-8",
+            )
+
+            # Index vault_a: memory/MEMORY.md must NOT be indexed as a document
+            idx_a = VaultIndexer(vault_root=vault_a, db_path=db_file, workspace_root=vault_a)
+            try:
+                paths_a = {r["rel_path"] for r in idx_a.list_notes(limit=50)}
+                self.assertIn("doc_a.md", paths_a)
+                self.assertNotIn("memory/MEMORY.md", paths_a)
+            finally:
+                idx_a.close()
+
+            # Switch to vault_b on same knowledge.db: doc_a cleared, vault_b memory merged (not overwritten)
+            idx_b = VaultIndexer(vault_root=vault_b, db_path=db_file, workspace_root=vault_b)
+            try:
+                paths_b = {r["rel_path"] for r in idx_b.list_notes(limit=50)}
+                self.assertEqual(paths_b, {"doc_b.md"})
+            finally:
+                idx_b.close()
+
+            with MemoryStore(db_path=db_file, mirror_path=vault_b / "memory" / "MEMORY.md") as ms_b:
+                contents = {m["content"] for m in ms_b.recall(limit=20)}
+                self.assertIn("Vault A 记忆", contents)
+                self.assertIn("Vault B 既有记忆", contents)
+
+    def test_handle_tool_call_json_null_safety_and_ephemeral_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            indexer = VaultIndexer(vault_root=None, db_path=":memory:", workspace_root=ws)
+            try:
+                # JSON nulls must not create knowledge/None/None.md or raise TypeError
+                tk, ek = handle_tool_call(
+                    indexer,
+                    "save_knowledge",
+                    {
+                        "title": "Null安全测试",
+                        "domain": None,
+                        "filename": None,
+                        "summary": None,
+                        "status": None,
+                        "content": "NullSafeBody_77\n",
+                    },
+                )
+                self.assertFalse(ek, tk)
+                rk = json.loads(tk)
+                self.assertTrue(rk["rel_path"].startswith("knowledge/general/"), rk)
+                self.assertNotIn("None", rk["rel_path"])
+
+                # 3-arg remember + recall_memory on :memory: indexer must persist across calls
+                tr, er = handle_tool_call(
+                    indexer,
+                    "remember",
+                    {
+                        "content": "内存会话记忆_Eph42",
+                        "category": None,
+                        "source": None,
+                        "importance": None,
+                    },
+                )
+                self.assertFalse(er, tr)
+
+                tc, ec = handle_tool_call(
+                    indexer,
+                    "recall_memory",
+                    {"query": "Eph42", "category": None, "limit": None},
+                )
+                self.assertFalse(ec, tc)
+                self.assertIn("Eph42", tc)
+            finally:
+                indexer.close()
+
+    async def test_web_ui_stats_readonly_corrupt_db_and_memory_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            ws = root / "vault"
+            ws.mkdir()
+            db_file = state / "knowledge.db"
+
+            app = PKMWebApp(vault_dir=ws, state_dir=state, host="127.0.0.1", port=0)
+            host, port = await app.start_server()
+            base = f"http://{host}:{port}"
+            try:
+                # Before DB exists: GET /api/knowledge/stats must NOT create knowledge.db on disk
+                for suffix in ("", "-wal", "-shm"):
+                    p = Path(f"{db_file}{suffix}")
+                    if p.exists():
+                        p.unlink()
+                c_pre, st_pre = await asyncio.to_thread(_http_json, f"{base}/api/knowledge/stats")
+                self.assertEqual(c_pre, 200)
+                self.assertEqual(st_pre["total_documents"], 0)
+                self.assertEqual(st_pre["memory"]["total_memories"], 0)
+                self.assertFalse(db_file.exists())
+
+                # Validation checks on POST /api/memories
+                c_cat, _ = await asyncio.to_thread(
+                    _http_json, f"{base}/api/memories", "POST", {"content": "x", "category": "invalid_cat"}
+                )
+                self.assertEqual(c_cat, 400)
+                c_tag1, _ = await asyncio.to_thread(
+                    _http_json, f"{base}/api/memories", "POST", {"content": "x", "tags": 123}
+                )
+                self.assertEqual(c_tag1, 400)
+                c_tag2, _ = await asyncio.to_thread(
+                    _http_json, f"{base}/api/memories", "POST", {"content": "x", "tags": {"a": 1}}
+                )
+                self.assertEqual(c_tag2, 400)
+                c_imp, _ = await asyncio.to_thread(
+                    _http_json, f"{base}/api/memories", "POST", {"content": "x", "importance": True}
+                )
+                self.assertEqual(c_imp, 400)
+
+                # Corrupt knowledge.db must return HTTP 200 with error field (not HTTP 500)
+                await app.mcp.close_all()
+                for suffix in ("-wal", "-shm"):
+                    p = Path(f"{db_file}{suffix}")
+                    if p.exists():
+                        p.unlink()
+                db_file.parent.mkdir(parents=True, exist_ok=True)
+                db_file.write_bytes(b"not a valid sqlite database")
+                c_corrupt, st_corrupt = await asyncio.to_thread(_http_json, f"{base}/api/knowledge/stats")
+                self.assertEqual(c_corrupt, 200)
+                self.assertIn("error", st_corrupt)
+                c_status, status_payload = await asyncio.to_thread(_http_json, f"{base}/api/status")
+                self.assertEqual(c_status, 200)
+                self.assertIn("error", status_payload["knowledge_stats"])
+            finally:
+                await app.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

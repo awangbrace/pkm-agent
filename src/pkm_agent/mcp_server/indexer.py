@@ -26,7 +26,21 @@ from pkm_agent.mcp_server.parser import (
 
 __all__ = ["NoteRecord", "VaultIndexer", "parse_frontmatter"]
 
-_SCHEMA_VERSION = "2"
+_SCHEMA_VERSION = "3"
+
+
+def _db_total_size_bytes(db_path: str) -> int:
+    if not db_path or db_path == ":memory:":
+        return 0
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        try:
+            if p.is_file():
+                total += p.stat().st_size
+        except OSError:
+            pass
+    return total
 
 
 def _sha256_file(path: Path) -> str:
@@ -82,6 +96,7 @@ class VaultIndexer:
             self.conn.execute("PRAGMA journal_mode=WAL;")
             self.conn.execute("PRAGMA busy_timeout=5000;")
 
+        self._ephemeral_memory_store: Any = None
         self._file_snapshot: dict[str, tuple[int, int, str]] = {}
         self._virtual_files: dict[str, Path] = {}
         self._init_schema()
@@ -89,6 +104,12 @@ class VaultIndexer:
         self.ensure_fresh()
 
     def close(self) -> None:
+        if self._ephemeral_memory_store is not None:
+            try:
+                self._ephemeral_memory_store.close()
+            except Exception:
+                pass
+            self._ephemeral_memory_store = None
         try:
             self.conn.close()
         except Exception:
@@ -107,7 +128,8 @@ class VaultIndexer:
         ver_row = cur.execute(
             "SELECT value FROM schema_meta WHERE key = 'indexer_schema_version'"
         ).fetchone()
-        if ver_row is None or str(ver_row["value"]) != _SCHEMA_VERSION:
+        recreated = ver_row is None or str(ver_row["value"]) != _SCHEMA_VERSION
+        if recreated:
             cur.execute("DROP TABLE IF EXISTS notes_meta")
             cur.execute("DROP TABLE IF EXISTS notes_fts")
             cur.execute(
@@ -130,6 +152,7 @@ class VaultIndexer:
                 mtime_ns INTEGER NOT NULL DEFAULT 0,
                 file_size INTEGER NOT NULL DEFAULT 0,
                 content_hash TEXT NOT NULL DEFAULT '',
+                body_hash TEXT NOT NULL DEFAULT '',
                 source_type TEXT NOT NULL DEFAULT 'vault',
                 indexed_at TEXT NOT NULL DEFAULT ''
             )
@@ -137,6 +160,9 @@ class VaultIndexer:
         )
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_notes_content_hash ON notes_meta(content_hash)"
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_notes_body_hash ON notes_meta(body_hash)"
         )
         cur.execute(
             """
@@ -150,6 +176,23 @@ class VaultIndexer:
             )
             """
         )
+
+        cur_vault_key = str(self.vault_root) if self.vault_root is not None else ""
+        vault_row = cur.execute(
+            "SELECT value FROM schema_meta WHERE key = 'indexer_vault_root'"
+        ).fetchone()
+        if vault_row is None:
+            cur.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('indexer_vault_root', ?)",
+                (cur_vault_key,),
+            )
+        elif str(vault_row["value"]) != cur_vault_key:
+            cur.execute("DELETE FROM notes_meta")
+            cur.execute("DELETE FROM notes_fts")
+            cur.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('indexer_vault_root', ?)",
+                (cur_vault_key,),
+            )
         self.conn.commit()
 
     def _load_snapshot_from_db(self) -> None:
@@ -189,6 +232,8 @@ class VaultIndexer:
                 if any(part.startswith(".") for part in rel.parts):
                     continue
                 rel_posix = rel.as_posix()
+                if rel_posix == "memory/MEMORY.md":
+                    continue
                 resolved = file_path.resolve()
                 domain = file_path.parent.relative_to(self.vault_root).as_posix()
                 src_type = self._classify_source_type(rel_posix, "vault")
@@ -284,10 +329,19 @@ class VaultIndexer:
         summary = str(parsed_meta.get("summary", first_non_empty[:120]))
         updated = str(parsed_meta.get("updated", ""))
         indexed_at = _utc_now_iso()
+        body_hash = str(parsed_meta.get("content_hash") or "").strip()
+        if not body_hash:
+            norm_body = parsed_body.strip()
+            body_hash = hashlib.sha256(norm_body.encode("utf-8")).hexdigest() if norm_body else digest
 
         cur.execute("DELETE FROM notes_fts WHERE rel_path = ?", (rel_path,))
         cur.execute(
-            "INSERT OR REPLACE INTO notes_meta VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            """
+            INSERT OR REPLACE INTO notes_meta (
+                rel_path, title, domain, tags, status, summary, updated, format, body,
+                mtime_ns, file_size, content_hash, body_hash, source_type, indexed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
             (
                 rel_path,
                 parsed_title,
@@ -301,6 +355,7 @@ class VaultIndexer:
                 mtime_ns,
                 file_size,
                 digest,
+                body_hash,
                 source_type,
                 indexed_at,
             ),
@@ -402,9 +457,9 @@ class VaultIndexer:
             return []
         self.ensure_fresh()
         rows = self.conn.execute(
-            "SELECT rel_path, title, domain, status, format, source_type, content_hash "
-            "FROM notes_meta WHERE content_hash = ? ORDER BY rel_path ASC",
-            (digest,),
+            "SELECT rel_path, title, domain, status, format, source_type, content_hash, body_hash "
+            "FROM notes_meta WHERE content_hash = ? OR body_hash = ? ORDER BY rel_path ASC",
+            (digest, digest),
         ).fetchall()
         return [dict(row) for row in rows]
 
@@ -425,11 +480,7 @@ class VaultIndexer:
             "  GROUP BY content_hash HAVING COUNT(*) > 1"
             ")"
         ).fetchone()
-        db_size = 0
-        if self.db_path != ":memory:":
-            p = Path(self.db_path)
-            if p.is_file():
-                db_size = p.stat().st_size
+        db_size = _db_total_size_bytes(self.db_path)
 
         return {
             "total_documents": total_docs,

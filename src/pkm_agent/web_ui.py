@@ -39,7 +39,7 @@ from pkm_agent.llm.client import (
     list_provider_presets,
     normalize_provider_name,
 )
-from pkm_agent.memory import MemoryStore
+from pkm_agent.memory import VALID_MEMORY_CATEGORIES, MemoryStore
 from pkm_agent.models import AgentConfig, ToolCall
 from pkm_agent.runtime.context import ContextManager
 from pkm_agent.runtime.guardrails import ApprovalDecision, HITLInterceptor, RiskLevel
@@ -47,6 +47,7 @@ from pkm_agent.runtime.engine import create_engine, list_engines
 from pkm_agent.runtime.session import SessionTree
 from pkm_agent.runtime.skills import PromptTemplateLoader, SkillLoader, default_repo_dir
 from pkm_agent.mcp_server.exporter import SUPPORTED_EXPORT_FORMATS
+from pkm_agent.mcp_server.indexer import _db_total_size_bytes
 from pkm_agent.mcp_server.parser import SUPPORTED_EXTENSIONS
 from pkm_agent.tools.mcp_client import MCPClientManager
 
@@ -507,6 +508,7 @@ class PKMWebApp:
 
     def _get_knowledge_stats(self) -> dict[str, Any]:
         db_file = self._knowledge_db_path()
+        mirror_path = str(self._effective_workspace_dir() / "memory" / "MEMORY.md")
         doc_stats: dict[str, Any] = {
             "total_documents": 0,
             "by_format": {},
@@ -515,47 +517,74 @@ class PKMWebApp:
             "by_source": {},
             "duplicate_groups": 0,
             "db_path": str(db_file),
-            "db_size_bytes": db_file.stat().st_size if db_file.is_file() else 0,
+            "db_size_bytes": _db_total_size_bytes(str(db_file)),
         }
-        if db_file.is_file():
-            conn = sqlite3.connect(str(db_file))
+        mem_stats: dict[str, Any] = {
+            "total_memories": 0,
+            "by_category": {},
+            "mirror_path": mirror_path,
+        }
+        if not db_file.is_file():
+            return {**doc_stats, "memory": mem_stats}
+
+        conn: sqlite3.Connection | None = None
+        try:
+            ro_uri = f"file:{urllib.parse.quote(str(db_file))}?mode=ro"
+            conn = sqlite3.connect(ro_uri, uri=True)
             conn.row_factory = sqlite3.Row
-            try:
-                conn.execute("PRAGMA busy_timeout=5000;")
-                has_tbl = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notes_meta'"
-                ).fetchone()
-                if has_tbl:
-                    total_row = conn.execute("SELECT COUNT(*) AS cnt FROM notes_meta").fetchone()
-                    doc_stats["total_documents"] = int(total_row["cnt"]) if total_row else 0
-                    for key, col in (
-                        ("by_format", "format"),
-                        ("by_domain", "domain"),
-                        ("by_status", "status"),
-                        ("by_source", "source_type"),
-                    ):
-                        try:
-                            rows = conn.execute(
-                                f"SELECT {col} AS k, COUNT(*) AS cnt FROM notes_meta "
-                                f"GROUP BY {col} ORDER BY cnt DESC, k ASC"
-                            ).fetchall()
-                            doc_stats[key] = {str(r["k"]): int(r["cnt"]) for r in rows}
-                        except sqlite3.OperationalError:
-                            pass
+            conn.execute("PRAGMA busy_timeout=5000;")
+
+            has_notes = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notes_meta'"
+            ).fetchone()
+            if has_notes:
+                total_row = conn.execute("SELECT COUNT(*) AS cnt FROM notes_meta").fetchone()
+                doc_stats["total_documents"] = int(total_row["cnt"]) if total_row else 0
+                for key, col in (
+                    ("by_format", "format"),
+                    ("by_domain", "domain"),
+                    ("by_status", "status"),
+                    ("by_source", "source_type"),
+                ):
                     try:
-                        dup_row = conn.execute(
-                            "SELECT COUNT(*) AS cnt FROM ("
-                            "  SELECT content_hash FROM notes_meta WHERE content_hash != '' "
-                            "  GROUP BY content_hash HAVING COUNT(*) > 1"
-                            ")"
-                        ).fetchone()
-                        doc_stats["duplicate_groups"] = int(dup_row["cnt"]) if dup_row else 0
+                        rows = conn.execute(
+                            f"SELECT {col} AS k, COUNT(*) AS cnt FROM notes_meta "
+                            f"GROUP BY {col} ORDER BY cnt DESC, k ASC"
+                        ).fetchall()
+                        doc_stats[key] = {str(r["k"]): int(r["cnt"]) for r in rows}
                     except sqlite3.OperationalError:
                         pass
-            finally:
-                conn.close()
-        with self._open_memory_store() as ms:
-            mem_stats = ms.stats()
+                try:
+                    dup_row = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM ("
+                        "  SELECT content_hash FROM notes_meta WHERE content_hash != '' "
+                        "  GROUP BY content_hash HAVING COUNT(*) > 1"
+                        ")"
+                    ).fetchone()
+                    doc_stats["duplicate_groups"] = int(dup_row["cnt"]) if dup_row else 0
+                except sqlite3.OperationalError:
+                    pass
+
+            has_mem = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+            ).fetchone()
+            if has_mem:
+                mt_row = conn.execute("SELECT COUNT(*) AS cnt FROM memories").fetchone()
+                mem_stats["total_memories"] = int(mt_row["cnt"]) if mt_row else 0
+                by_cat: dict[str, int] = {}
+                for row in conn.execute(
+                    "SELECT category, COUNT(*) AS cnt FROM memories GROUP BY category ORDER BY cnt DESC, category ASC"
+                ).fetchall():
+                    by_cat[str(row["category"])] = int(row["cnt"])
+                mem_stats["by_category"] = by_cat
+        except sqlite3.Error as exc:
+            doc_stats["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
         return {**doc_stats, "memory": mem_stats}
 
     async def _sync_pkm_server(self) -> None:
@@ -962,6 +991,7 @@ class PKMWebApp:
 
         if method == "GET" and path == "/api/status":
             cfg = self.config_store.get_public()
+            knowledge_stats = await asyncio.to_thread(self._get_knowledge_stats)
             await self._send_json(
                 writer,
                 200,
@@ -981,13 +1011,14 @@ class PKMWebApp:
                     "pending_approvals": self.approval_handler.list_pending(),
                     "feishu_ws": self._feishu_ws_info(),
                     "feishu_webhook_path": "/api/feishu/events",
-                    "knowledge_stats": self._get_knowledge_stats(),
+                    "knowledge_stats": knowledge_stats,
                 },
             )
             return
 
         if method == "GET" and path == "/api/knowledge/stats":
-            await self._send_json(writer, 200, self._get_knowledge_stats())
+            knowledge_stats = await asyncio.to_thread(self._get_knowledge_stats)
+            await self._send_json(writer, 200, knowledge_stats)
             return
 
         if method == "GET" and path == "/api/memories":
@@ -1000,9 +1031,12 @@ class PKMWebApp:
             except ValueError:
                 await self._send_json(writer, 400, {"error": "Invalid limit parameter"})
                 return
-            with self._open_memory_store() as ms:
-                items = ms.recall(query=query, category=category, limit=limit)
-                mem_stats = ms.stats()
+
+            def _do_recall() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+                with self._open_memory_store() as ms:
+                    return ms.recall(query=query, category=category, limit=limit), ms.stats()
+
+            items, mem_stats = await asyncio.to_thread(_do_recall)
             await self._send_json(writer, 200, {"memories": items, "stats": mem_stats})
             return
 
@@ -1012,21 +1046,56 @@ class PKMWebApp:
             if not content:
                 await self._send_json(writer, 400, {"error": "content is required"})
                 return
+            raw_cat = payload.get("category")
+            if raw_cat is None or str(raw_cat).strip() == "":
+                category = "fact"
+            else:
+                category = str(raw_cat).strip().lower()
+                if category not in VALID_MEMORY_CATEGORIES:
+                    await self._send_json(
+                        writer,
+                        400,
+                        {"error": f"category must be one of: {', '.join(VALID_MEMORY_CATEGORIES)}"},
+                    )
+                    return
             raw_imp = payload.get("importance", 3)
+            if isinstance(raw_imp, bool):
+                await self._send_json(writer, 400, {"error": "importance must be an integer"})
+                return
             try:
                 importance = int(raw_imp)
             except (TypeError, ValueError):
                 await self._send_json(writer, 400, {"error": "importance must be an integer"})
                 return
-            with self._open_memory_store() as ms:
-                res = ms.remember(
-                    content=content,
-                    category=str(payload.get("category") or "fact"),
-                    tags=payload.get("tags"),
-                    source=str(payload.get("source") or "web_ui"),
-                    importance=importance,
-                )
-                mem_stats = ms.stats()
+            raw_tags = payload.get("tags")
+            if raw_tags is not None:
+                if isinstance(raw_tags, str):
+                    pass
+                elif isinstance(raw_tags, list) and all(
+                    t is None or (not isinstance(t, (dict, list, bool))) for t in raw_tags
+                ):
+                    pass
+                else:
+                    await self._send_json(
+                        writer,
+                        400,
+                        {"error": "tags must be a list of strings or a comma-separated string"},
+                    )
+                    return
+            source = str(payload.get("source") or "web_ui")
+
+            def _do_remember() -> tuple[dict[str, Any], dict[str, Any]]:
+                with self._open_memory_store() as ms:
+                    res = ms.remember(
+                        content=content,
+                        category=category,
+                        tags=raw_tags,
+                        source=source,
+                        importance=importance,
+                    )
+                    return res, ms.stats()
+
+            res, mem_stats = await asyncio.to_thread(_do_remember)
             await self._send_json(writer, 200, {**res, "stats": mem_stats})
             return
 
@@ -1036,9 +1105,13 @@ class PKMWebApp:
             if not mem_id:
                 await self._send_json(writer, 400, {"error": "id is required"})
                 return
-            with self._open_memory_store() as ms:
-                deleted = ms.forget(mem_id)
-                mem_stats = ms.stats()
+
+            def _do_forget() -> tuple[bool, dict[str, Any]]:
+                with self._open_memory_store() as ms:
+                    deleted = ms.forget(mem_id)
+                    return deleted, ms.stats()
+
+            deleted, mem_stats = await asyncio.to_thread(_do_forget)
             await self._send_json(
                 writer,
                 200 if deleted else 404,
@@ -1648,7 +1721,7 @@ WEB_UI_HTML = """<!doctype html>
       renderUploadedFiles(data.uploaded_files || []);
       renderExportedFiles(data.exported_files || []);
       renderKnowledgeStats(data.knowledge_stats || null);
-      fetchMemories();
+      await fetchMemories();
       const sl = document.getElementById("sessionList");
       sl.innerHTML = "";
       const sessions = data.sessions || [];
@@ -1940,12 +2013,16 @@ WEB_UI_HTML = """<!doctype html>
       el.textContent = `已索引 ${docs} 篇文档 · ${mems} 条记忆 · DB ${kb} KB`;
     }
 
+    let memoriesReqSeq = 0;
+
     async function fetchMemories() {
       const el = document.getElementById("memoryList");
       if (!el) return;
+      const reqId = ++memoriesReqSeq;
       const res = await fetch("/api/memories?limit=20");
-      if (!res.ok) return;
+      if (!res.ok || reqId !== memoriesReqSeq) return;
       const data = await res.json();
+      if (reqId !== memoriesReqSeq) return;
       const items = data.memories || [];
       el.innerHTML = "";
       if (!items.length) {
@@ -1982,16 +2059,32 @@ WEB_UI_HTML = """<!doctype html>
       });
       if (res.ok) {
         await fetchStatus();
+      } else {
+        let errMsg = "保存记忆失败";
+        try {
+          const errData = await res.json();
+          if (errData && errData.error) errMsg = errData.error;
+        } catch (_) {}
+        alert(errMsg);
       }
     }
 
     async function deleteMemory(id) {
-      await fetch("/api/memories/delete", {
+      const res = await fetch("/api/memories/delete", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({id})
       });
-      await fetchStatus();
+      if (res.ok) {
+        await fetchStatus();
+      } else {
+        let errMsg = "删除记忆失败";
+        try {
+          const errData = await res.json();
+          if (errData && errData.error) errMsg = errData.error;
+        } catch (_) {}
+        alert(errMsg);
+      }
     }
 
     async function uploadFiles(fileList) {

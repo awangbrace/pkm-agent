@@ -81,10 +81,10 @@ updated: 2026-12-23
 
 ```text
 pkm-agent/
-├── pyproject.toml                  # [已实现] v0.5.0，纯标准库零依赖（可选 extra: docs / feishu-ws / all）
+├── pyproject.toml                  # [已实现] v0.7.1，纯标准库零依赖（可选 extra: docs / feishu-ws / all）
 ├── README.md                       # [已实现] 快速启动、Web/飞书接入与评测指南
 ├── docs/
-│   ├── ARCHITECTURE.md             # [已实现] 本设计文档（v1.9）
+│   ├── ARCHITECTURE.md             # [已实现] 本设计文档（v0.7.1 + Phase 1/2 持久化知识库）
 │   └── DEPLOY_AND_USAGE.md         # [已实现] Linux/Docker 启动、DeepSeek 与飞书长连接部署清单
 ├── templates/                      # [已实现] 默认美观模板（reference.docx A4 + slides_master.pptx 16:9）
 ├── skills/                         # [已实现] 渐进式加载的领域技能包（SKILL.md）
@@ -92,14 +92,16 @@ pkm-agent/
 │   └── write_tech_doc/SKILL.md     # [已实现] 技术方案/调研综述模板与强制路径溯源约束
 ├── prompts/                        # [已实现] 斜杠命令模板（/curate、/brief、/feishu-tidy）
 ├── src/pkm_agent/
-│   ├── cli.py                      # [已实现] 终端入口（pkm-agent，支持斜杠命令与 SkillLoader）
-│   ├── web_ui.py                   # [已实现] 本地零依赖 Web 工作台（SSE + 热配置 + 拖拽上传 + 成品下载 + HITL 卡片）
+│   ├── cli.py                      # [已实现] 终端入口（pkm-agent，支持斜杠命令、SkillLoader 与 --db 知识库）
+│   ├── memory.py                   # [已实现] 跨会话长期记忆（SQLite FTS5 + 原子无损 MEMORY.md 镜像）
+│   ├── web_ui.py                   # [已实现] 本地零依赖 Web 工作台（SSE + 热配置 + 拖拽上传 + 成品下载 + 记忆面板 + HITL 卡片）
 │   ├── feishu_bot.py               # [已实现] 飞书机器人桥接（WebSocket 长连接默认 + Webhook 回退 + 远程审批）
 │   ├── models.py                   # [已实现] 统一数据契约（Message / ToolCall / LLMResponse）
 │   ├── llm/
 │   │   └── client.py               # [已实现] DeepSeek 原生适配 + OpenAI 兼容模型层
 │   ├── runtime/
 │   │   ├── loop.py                 # [已实现] Agent Loop（执行循环 + load_skill 内置工具 + 压缩触发 + 熔断）
+│   │   ├── engine.py               # [已实现] 可插拔 AgentEngine Protocol 与注册表
 │   │   ├── context.py              # [已实现] Context Manager（静态前缀 + 历史推理清理 + maybe_compact + 截断）
 │   │   ├── session.py              # [已实现] 树状 JSONL Session（id / parentId 分叉与回放）
 │   │   ├── guardrails.py           # [已实现] 异步 HITL 拦截器（风险分级 + asyncio.to_thread 非阻塞审批）
@@ -107,16 +109,18 @@ pkm-agent/
 │   ├── tools/
 │   │   └── mcp_client.py           # [已实现] 异步 MCP stdio Client（支持热断开与重连）
 │   └── mcp_server/
-│       ├── pkm_server.py           # [已实现] 多源多格式本地文档 MCP Server（6 工具，含 export_document 与 Git 护栏）
-│       ├── feishu_server.py        # [已实现] 飞书云文档与知识库 7 工具双向 MCP Server
-│       ├── indexer.py              # [已实现] 多源 SQLite FTS5 混合索引（支持文件夹/文件列表/纯飞书工作区 + mtime 刷新）
+│       ├── pkm_server.py           # [已实现] 多源多格式本地文档 MCP Server（9 工具，含 save_knowledge / remember / recall_memory / export_document 与 Git 护栏）
+│       ├── feishu_server.py        # [已实现] 飞书云文档与知识库 11 工具双向 MCP Server
+│       ├── indexer.py              # [已实现] 持久化 SQLite WAL + FTS5 混合索引（schema v3，body_hash 查重 + vault_root 隔离 + mtime/SHA-256 增量刷新）
 │       ├── parser.py               # [已实现] 多格式解析器（.md/.txt/.pdf/.docx/.pptx，含零依赖 OOXML 兜底）
 │       └── exporter.py             # [已实现] 多格式导出器（.md/.html/.docx/.pptx/.pdf，支持模板与中文 PDF）
 ├── tests/
-│   ├── test_mvp_e2e.py             # [已实现] 7 项核心运行时/Git/飞书 MCP 端到端测试
-│   ├── test_web_and_feishu_bot.py  # [已实现] 3 项 Web 配置/SSE 审批/飞书长连接与 Webhook 集成测试
-│   ├── test_stage3_skills_and_evals.py # [已实现] 3 项技能加载、斜杠命令与黄金评测套件测试
-│   └── test_stage4_multisource_and_formats.py # [已实现] 6 项多源输入、多格式解析导出、默认模板、拖拽上传与下载测试
+│   ├── test_mvp_e2e.py             # [已实现] 核心运行时/Git/飞书 MCP 端到端测试
+│   ├── test_web_and_feishu_bot.py  # [已实现] Web 配置/SSE 审批/飞书长连接与 Webhook 集成测试
+│   ├── test_stage3_skills_and_evals.py # [已实现] 技能加载、斜杠命令与黄金评测套件测试
+│   ├── test_stage4_multisource_and_formats.py # [已实现] 多源输入、多格式解析导出、默认模板、拖拽上传与下载测试
+│   ├── test_review_fixes.py        # [已实现] Review #1/#2 安全性与回归测试
+│   └── test_knowledge_and_memory.py # [已实现] Phase 1/2 持久化 knowledge.db、归档查重、记忆镜像与边界回归测试
 └── evals/
     ├── cases.json                  # [已实现] 9 条黄金评测用例（引用/拒答/技能加载/DOCX+PDF 检索/导出校验）
     └── runner.py                   # [已实现] 离线评测脚手架（支持 --demo 与真实 DeepSeek/OpenAI）
@@ -189,3 +193,11 @@ pkm-agent/
 - **多模型无缝切换与内核解耦**：
   - `llm/client.py` 内置 `deepseek`、`opencode-go`（默认 `https://opencode.ai/inference/go/v1`，自动携带 `User-Agent` 与 `x-opencode-session`）、`gemini` 与 `custom` 预留项；发送前按厂商能力自动剥离 DeepSeek 专属 `reasoning_content` / `thinking`，保证同一会话中途切模型零报错。
   - `runtime/engine.py` 提供极薄 `AgentEngine` Protocol 与 `create_engine` / `register_engine` 注册表，将 Web/飞书/CLI 入口与 `AgentLoop` 内核彻底解耦。
+
+## Phase 1 + Phase 2 补充：持久化知识库与跨会话长期记忆
+
+- **持久化 `knowledge.db`（`indexer.py` schema v3）**：以 SQLite WAL + FTS5 存储 `notes_meta` 与 `notes_fts`，记录 `mtime_ns`、`file_size`、`content_hash`（整文件 SHA-256）、`body_hash`（归一化正文 SHA-256）、`source_type` 与 `indexed_at`；冷启动基于快照跳过未变更文件重解析；在 `schema_meta` 记录 `indexer_vault_root` 隔离不同知识库，并显式排除 `memory/MEMORY.md` 防止自索引。
+- **知识归档与防覆盖（`pkm_server.py`）**：`pkm_server` 扩展至 9 个工具，新增 `save_knowledge`（`LOW_WRITE`），基于 `body_hash` 索引实现 O(1) 查重；在 `overwrite=False` 且目标文件同名但内容不同时返回 `exists_skipped` 拒绝静默覆盖，落盘采用同目录临时文件 + `os.replace()` 原子写入。
+- **跨会话长期记忆（`memory.py`）**：`MemoryStore` 将结构化记忆持久化至 `memories` / `memories_fts`，并通过原子替换同步至可读 `memory/MEMORY.md` 镜像（兼容 `\r\n`、`<!--`、`-->` 等特殊字符无损往返、脏元数据容错、FTS5 孤儿行清理及跨 vault 切换时先合并目标 `MEMORY.md`）；删除 `knowledge.db` 后启动自动重建。
+- **Web 只读状态与记忆面板（`web_ui.py`）**：`GET /api/knowledge/stats` 与 `/api/status` 以只读 SQLite URI（`mode=ro`）读取统计（DB 未创建时不落盘空库、异常时优雅返回 `error` 字段），全部 SQLite I/O 经 `asyncio.to_thread()` 卸载，并提供 `/api/memories` 增删查接口（严格校验 `category` / `tags` / `importance`）。
+

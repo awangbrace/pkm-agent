@@ -2,6 +2,21 @@
 
 All notable changes to `pkm-agent` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Phase 1 — 持久化本地知识库（`knowledge.db`）**：`VaultIndexer` 支持 SQLite WAL + FTS5 schema v3 持久化索引，冷启动跳过未变更文件解析，记录 `mtime_ns`、`file_size`、`content_hash`（整文件 SHA-256）、`body_hash`（归一化正文 SHA-256）、`source_type` 与 `indexed_at`，并追踪 `indexer_vault_root` 防止切换知识库时产生跨库脏缓存；显式排除 `memory/MEMORY.md` 防止自索引污染；`db_size_bytes` 计入主库与 `-wal`/`-shm` 总大小。
+- **Phase 2 — 知识归档沉淀与跨会话长期记忆**：
+  - `pkm_server.py` 扩展至 **9 个工具**：新增 `save_knowledge`（`LOW_WRITE`，归档至 `knowledge/<domain>/`，`body_hash` 索引级 O(1) 去重、同名防静默覆盖 `exists_skipped`、临时文件原子替换）、`remember`（`LOW_WRITE`）与 `recall_memory`（`READ_ONLY`），CLI/Web 自动注入长期记忆摘要。
+  - 新增 `src/pkm_agent/memory.py`（`MemoryStore`）：SQLite FTS5 + 原子无损 `memory/MEMORY.md` 镜像，支持删库自动重建与跨 vault 切换时先合并目标 `MEMORY.md`。
+  - Web UI 新增 `GET /api/knowledge/stats`（纯只读 `mode=ro`，库不存在时不建空库，损坏时优雅返回 `error` 字段）、`GET/POST /api/memories` 与 `POST /api/memories/delete`（`asyncio.to_thread` 异步卸载与严格参数校验），前端侧边栏新增记忆管理面板与请求序号防乱序。
+
+### Fixed
+- 修复 `save_knowledge` 在 `overwrite=False` 时同名不同内容文件被静默覆盖的问题。
+- 修复 `MEMORY.md` 镜像往返解析中 `\r\n`、`<!--`、`-->` 导致的截断、非原子写入风险、脏元数据崩溃以及 `content_hash` 冲突时的 `memories_fts` 孤儿行残留。
+- 修复 `handle_tool_call` 在 LLM 传入 JSON `null` 可选参数时生成 `"None"` 路径或触发 `TypeError` 的问题，并在 `:memory:` 模式下复用会话级 `MemoryStore`。
+- 更新 `cli.py` `--auto-approve-drafts` 帮助说明及 `docs/ARCHITECTURE.md` 架构文档以匹配 9 工具与持久化知识库设计。
+
 ## [0.7.1] - 2026-12-24
 
 ### Added

@@ -11,11 +11,13 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 from typing import Any
+import uuid
 
 from pkm_agent import __version__
 from pkm_agent.mcp_server.exporter import default_templates_dir, export_document as _export_document
@@ -253,8 +255,20 @@ def _save_knowledge(
         raw_tags = tags
     if isinstance(raw_tags, str):
         tag_list = [t.strip() for t in raw_tags.split(",") if t.strip()]
+    elif raw_tags is None:
+        tag_list = []
+    elif isinstance(raw_tags, (list, tuple, set)):
+        tag_list = []
+        for t in raw_tags:
+            if isinstance(t, (dict, list, tuple, set)):
+                raise ValueError("tags must be a list of strings or a comma-separated string")
+            if t is None:
+                continue
+            s = str(t).strip()
+            if s:
+                tag_list.append(s)
     else:
-        tag_list = [str(t).strip() for t in (raw_tags or []) if str(t).strip()]
+        raise ValueError("tags must be a list of strings or a comma-separated string")
 
     first_line = next((ln.strip() for ln in norm_body.splitlines() if ln.strip()), "")
     clean_summary = str(summary or existing_meta.get("summary") or first_line[:120]).strip()
@@ -270,32 +284,28 @@ def _save_knowledge(
         raise PermissionError(f"Knowledge path escaped knowledge/{safe_domain}/: {filename}")
 
     if not overwrite:
-        # Check exact file hash matches in index AND normalized body hash matches in existing knowledge/ files
-        dup_paths: list[str] = []
-        for match in indexer.find_by_hash(body_hash):
-            if match["rel_path"].startswith("knowledge/"):
-                dup_paths.append(match["rel_path"])
-        if knowledge_root.is_dir():
-            for existing_md in sorted(knowledge_root.rglob("*.md")):
-                rel_ex = existing_md.relative_to(ws_root).as_posix()
-                if rel_ex in dup_paths:
-                    continue
-                try:
-                    ex_raw = existing_md.read_text(encoding="utf-8", errors="replace")
-                    ex_meta, ex_body = parse_frontmatter(ex_raw, fallback_title=existing_md.stem)
-                    ex_hash = str(ex_meta.get("content_hash") or "").strip()
-                    if not ex_hash:
-                        ex_hash = hashlib.sha256(ex_body.strip().encode("utf-8")).hexdigest()
-                    if ex_hash == body_hash:
-                        dup_paths.append(rel_ex)
-                except OSError:
-                    continue
+        # O(1) index lookup matching both full-file content_hash and normalized body_hash
+        dup_paths = [
+            match["rel_path"]
+            for match in indexer.find_by_hash(body_hash)
+            if match["rel_path"].startswith("knowledge/")
+        ]
         if dup_paths:
             return json.dumps(
                 {
                     "status": "duplicate_skipped",
                     "existing_paths": dup_paths,
                     "content_hash": body_hash,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        if target.is_file():
+            return json.dumps(
+                {
+                    "status": "exists_skipped",
+                    "existing_path": target.relative_to(ws_root).as_posix(),
+                    "message": "Target file already exists with different content; pass a different filename or overwrite=true.",
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -318,7 +328,16 @@ def _save_knowledge(
     frontmatter_lines.append("---")
 
     full_md = "\n".join(frontmatter_lines) + "\n\n" + norm_body + "\n"
-    target.write_text(full_md, encoding="utf-8")
+    tmp_file = domain_dir / f".{clean_name}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_file.write_text(full_md, encoding="utf-8")
+        os.replace(tmp_file, target)
+    except Exception:
+        try:
+            tmp_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     indexer.ensure_fresh()
     return json.dumps(
         {
@@ -411,10 +430,36 @@ def _propose_git_patch(
         indexer.ensure_fresh()
 
 
-def _lazy_memory_store(indexer: VaultIndexer) -> MemoryStore:
-    return MemoryStore(
-        db_path=indexer.db_path,
-        mirror_path=indexer.workspace_root / "memory" / "MEMORY.md",
+def _opt_str(args: dict[str, Any], key: str, default: str = "") -> str:
+    val = args.get(key)
+    if val is None:
+        return default
+    return str(val)
+
+
+def _opt_int(args: dict[str, Any], key: str, default: int) -> int:
+    val = args.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"{key} must be an integer")
+    return int(val)
+
+
+def _lazy_memory_store(indexer: VaultIndexer) -> tuple[MemoryStore, bool]:
+    if indexer.db_path == ":memory:":
+        if indexer._ephemeral_memory_store is None:
+            indexer._ephemeral_memory_store = MemoryStore(
+                db_path=":memory:",
+                mirror_path=indexer.workspace_root / "memory" / "MEMORY.md",
+            )
+        return indexer._ephemeral_memory_store, False
+    return (
+        MemoryStore(
+            db_path=indexer.db_path,
+            mirror_path=indexer.workspace_root / "memory" / "MEMORY.md",
+        ),
+        True,
     )
 
 
@@ -427,67 +472,72 @@ def handle_tool_call(
     try:
         if name == "list_notes":
             items = indexer.list_notes(
-                dir_prefix=str(args.get("dir_prefix", "")),
-                status=str(args.get("status", "")),
-                domain=str(args.get("domain", "")),
-                limit=int(args.get("limit", 30)),
+                dir_prefix=_opt_str(args, "dir_prefix"),
+                status=_opt_str(args, "status"),
+                domain=_opt_str(args, "domain"),
+                limit=_opt_int(args, "limit", 30),
             )
             return json.dumps(items, ensure_ascii=False, indent=2), False
 
         if name == "search_notes":
-            query = str(args.get("query", "")).strip()
+            query = _opt_str(args, "query").strip()
             if not query:
                 return "Missing required parameter: query", True
             items = indexer.search_notes(
                 query=query,
-                domain=str(args.get("domain", "")),
-                top_k=int(args.get("top_k", 8)),
+                domain=_opt_str(args, "domain"),
+                top_k=_opt_int(args, "top_k", 8),
             )
             return json.dumps(items, ensure_ascii=False, indent=2), False
 
         if name == "read_note":
-            rel_path = str(args.get("rel_path", "")).strip()
+            rel_path = _opt_str(args, "rel_path").strip()
             if not rel_path:
                 return "Missing required parameter: rel_path", True
             return indexer.read_note(rel_path), False
 
         if name == "write_draft":
-            filename = str(args.get("filename", "")).strip()
-            content = str(args.get("content", ""))
+            filename = _opt_str(args, "filename").strip()
+            content = _opt_str(args, "content")
             if not filename or not content:
                 return "Missing required parameters: filename and content", True
             return _write_draft(indexer, filename, content), False
 
         if name == "save_knowledge":
-            title = str(args.get("title", "")).strip()
+            title = _opt_str(args, "title").strip()
             if not title:
                 return "Missing required parameter: title", True
             return _save_knowledge(
                 indexer,
                 title=title,
-                domain=str(args.get("domain", "general")),
-                content=str(args.get("content", "")),
-                source_rel_path=str(args.get("source_rel_path", "")).strip(),
-                filename=str(args.get("filename", "")).strip(),
+                domain=_opt_str(args, "domain", "general") or "general",
+                content=_opt_str(args, "content"),
+                source_rel_path=_opt_str(args, "source_rel_path").strip(),
+                filename=_opt_str(args, "filename").strip(),
                 tags=args.get("tags"),
-                summary=str(args.get("summary", "")).strip(),
-                status=str(args.get("status", "curated")).strip(),
+                summary=_opt_str(args, "summary").strip(),
+                status=_opt_str(args, "status", "curated").strip() or "curated",
                 overwrite=bool(args.get("overwrite", False)),
             ), False
 
         if name == "remember":
-            content = str(args.get("content", "")).strip()
+            content = _opt_str(args, "content").strip()
             if not content:
                 return "Missing required parameter: content", True
-            owns_store = memory_store is None
-            store = memory_store if memory_store is not None else _lazy_memory_store(indexer)
+            if memory_store is not None:
+                store, owns_store = memory_store, False
+            else:
+                store, owns_store = _lazy_memory_store(indexer)
             try:
+                raw_tags = args.get("tags")
+                if raw_tags is not None and not isinstance(raw_tags, (str, list, tuple, set)):
+                    raise ValueError("tags must be a list of strings or a comma-separated string")
                 res = store.remember(
                     content=content,
-                    category=str(args.get("category", "fact")),
-                    tags=args.get("tags"),
-                    source=str(args.get("source", "")),
-                    importance=int(args.get("importance", 3)),
+                    category=_opt_str(args, "category", "fact") or "fact",
+                    tags=raw_tags,
+                    source=_opt_str(args, "source"),
+                    importance=_opt_int(args, "importance", 3),
                 )
             finally:
                 if owns_store:
@@ -495,13 +545,15 @@ def handle_tool_call(
             return json.dumps(res, ensure_ascii=False, indent=2), False
 
         if name == "recall_memory":
-            owns_store = memory_store is None
-            store = memory_store if memory_store is not None else _lazy_memory_store(indexer)
+            if memory_store is not None:
+                store, owns_store = memory_store, False
+            else:
+                store, owns_store = _lazy_memory_store(indexer)
             try:
                 items = store.recall(
-                    query=str(args.get("query", "")),
-                    category=str(args.get("category", "")),
-                    limit=int(args.get("limit", 10)),
+                    query=_opt_str(args, "query"),
+                    category=_opt_str(args, "category"),
+                    limit=_opt_int(args, "limit", 10),
                 )
             finally:
                 if owns_store:
@@ -509,12 +561,12 @@ def handle_tool_call(
             return json.dumps(items, ensure_ascii=False, indent=2), False
 
         if name == "export_document":
-            filename = str(args.get("filename", "")).strip()
-            fmt = str(args.get("format", "")).strip()
-            content = str(args.get("content", ""))
-            source_rel_path = str(args.get("source_rel_path", "")).strip()
-            title = str(args.get("title", "")).strip()
-            template_raw = str(args.get("template_path", "")).strip()
+            filename = _opt_str(args, "filename").strip()
+            fmt = _opt_str(args, "format").strip()
+            content = _opt_str(args, "content")
+            source_rel_path = _opt_str(args, "source_rel_path").strip()
+            title = _opt_str(args, "title").strip()
+            template_raw = _opt_str(args, "template_path").strip()
             if not filename or not fmt:
                 return "Missing required parameters: filename and format", True
             if not content and source_rel_path:
@@ -542,10 +594,10 @@ def handle_tool_call(
             ), False
 
         if name == "propose_git_patch":
-            branch = str(args.get("branch", "")).strip()
-            rel_path = str(args.get("rel_path", "")).strip()
-            new_content = str(args.get("new_content", ""))
-            commit_msg = str(args.get("commit_msg", "")).strip()
+            branch = _opt_str(args, "branch").strip()
+            rel_path = _opt_str(args, "rel_path").strip()
+            new_content = _opt_str(args, "new_content")
+            commit_msg = _opt_str(args, "commit_msg").strip()
             if not all([branch, rel_path, new_content, commit_msg]):
                 return "Missing required parameters: branch, rel_path, new_content, commit_msg", True
             return _propose_git_patch(indexer, branch, rel_path, new_content, commit_msg), False

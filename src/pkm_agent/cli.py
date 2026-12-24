@@ -184,7 +184,7 @@ def main() -> None:
     parser.add_argument("--model", default=None, help="模型名称（DeepSeek 默认 deepseek-flash，可选 deepseek-v4-pro）")
     parser.add_argument("--engine", default="react", help="Agent 内核引擎名称（默认 react，可插拔扩展）")
     parser.add_argument("--no-thinking", action="store_true", help="关闭 DeepSeek 思考模式")
-    parser.add_argument("--auto-approve-drafts", action="store_true", help="自动放行 write_draft 与 export_document（高危操作仍需确认）")
+    parser.add_argument("--auto-approve-drafts", action="store_true", help="自动放行 LOW_WRITE 操作（write_draft / save_knowledge / remember / export_document；高危操作仍需确认）")
     parser.add_argument("--auto-approve", action="store_true", help="自动放行所有写操作（仅建议用于自动化测试）")
     parser.add_argument("--enable-feishu", action="store_true", help="挂载飞书云文档 MCP Server（支持无本地目录的纯飞书模式）")
     parser.add_argument("--skills-dir", default=None, help="自定义 skills/ 目录路径")
