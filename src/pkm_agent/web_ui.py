@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import sys
 from typing import Any
 import urllib.parse
@@ -38,6 +39,7 @@ from pkm_agent.llm.client import (
     list_provider_presets,
     normalize_provider_name,
 )
+from pkm_agent.memory import MemoryStore
 from pkm_agent.models import AgentConfig, ToolCall
 from pkm_agent.runtime.context import ContextManager
 from pkm_agent.runtime.guardrails import ApprovalDecision, HITLInterceptor, RiskLevel
@@ -494,13 +496,84 @@ class PKMWebApp:
         ws.mkdir(parents=True, exist_ok=True)
         return ws
 
+    def _knowledge_db_path(self) -> Path:
+        return (self.state_dir / "knowledge.db").resolve()
+
+    def _open_memory_store(self) -> MemoryStore:
+        return MemoryStore(
+            db_path=self._knowledge_db_path(),
+            mirror_path=self._effective_workspace_dir() / "memory" / "MEMORY.md",
+        )
+
+    def _get_knowledge_stats(self) -> dict[str, Any]:
+        db_file = self._knowledge_db_path()
+        doc_stats: dict[str, Any] = {
+            "total_documents": 0,
+            "by_format": {},
+            "by_domain": {},
+            "by_status": {},
+            "by_source": {},
+            "duplicate_groups": 0,
+            "db_path": str(db_file),
+            "db_size_bytes": db_file.stat().st_size if db_file.is_file() else 0,
+        }
+        if db_file.is_file():
+            conn = sqlite3.connect(str(db_file))
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA busy_timeout=5000;")
+                has_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notes_meta'"
+                ).fetchone()
+                if has_tbl:
+                    total_row = conn.execute("SELECT COUNT(*) AS cnt FROM notes_meta").fetchone()
+                    doc_stats["total_documents"] = int(total_row["cnt"]) if total_row else 0
+                    for key, col in (
+                        ("by_format", "format"),
+                        ("by_domain", "domain"),
+                        ("by_status", "status"),
+                        ("by_source", "source_type"),
+                    ):
+                        try:
+                            rows = conn.execute(
+                                f"SELECT {col} AS k, COUNT(*) AS cnt FROM notes_meta "
+                                f"GROUP BY {col} ORDER BY cnt DESC, k ASC"
+                            ).fetchall()
+                            doc_stats[key] = {str(r["k"]): int(r["cnt"]) for r in rows}
+                        except sqlite3.OperationalError:
+                            pass
+                    try:
+                        dup_row = conn.execute(
+                            "SELECT COUNT(*) AS cnt FROM ("
+                            "  SELECT content_hash FROM notes_meta WHERE content_hash != '' "
+                            "  GROUP BY content_hash HAVING COUNT(*) > 1"
+                            ")"
+                        ).fetchone()
+                        doc_stats["duplicate_groups"] = int(dup_row["cnt"]) if dup_row else 0
+                    except sqlite3.OperationalError:
+                        pass
+            finally:
+                conn.close()
+        with self._open_memory_store() as ms:
+            mem_stats = ms.stats()
+        return {**doc_stats, "memory": mem_stats}
+
     async def _sync_pkm_server(self) -> None:
         async with self._sync_lock:
             src_dir = str(Path(__file__).resolve().parents[1])
             ws = self._effective_workspace_dir()
             vault = self._effective_vault_dir()
             files = self._effective_source_files()
-            cmd = [sys.executable, "-m", "pkm_agent.mcp_server.pkm_server", "--workspace", str(ws)]
+            db_path = self._knowledge_db_path()
+            cmd = [
+                sys.executable,
+                "-m",
+                "pkm_agent.mcp_server.pkm_server",
+                "--workspace",
+                str(ws),
+                "--db",
+                str(db_path),
+            ]
             if vault is not None:
                 cmd.extend(["--vault", str(vault)])
             if files:
@@ -655,7 +728,9 @@ class PKMWebApp:
                     auto_approve_low_write=bool(cfg.get("auto_approve_low_write", False)),
                 )
                 expanded_query, _ = self.prompt_loader.expand(query)
-                full_sys = SYSTEM_PROMPT + self.skill_loader.build_catalog_prompt()
+                with self._open_memory_store() as ms:
+                    mem_summary = ms.build_prompt_summary()
+                full_sys = SYSTEM_PROMPT + self.skill_loader.build_catalog_prompt() + mem_summary
                 ctx = ContextManager(system_prompt=full_sys, session=session, tmp_dir=self.state_dir / "tmp")
                 loop = create_engine(
                     str(cfg.get("engine") or "react"),
@@ -906,7 +981,68 @@ class PKMWebApp:
                     "pending_approvals": self.approval_handler.list_pending(),
                     "feishu_ws": self._feishu_ws_info(),
                     "feishu_webhook_path": "/api/feishu/events",
+                    "knowledge_stats": self._get_knowledge_stats(),
                 },
+            )
+            return
+
+        if method == "GET" and path == "/api/knowledge/stats":
+            await self._send_json(writer, 200, self._get_knowledge_stats())
+            return
+
+        if method == "GET" and path == "/api/memories":
+            q = urllib.parse.parse_qs(query_string)
+            query = (q.get("q") or [""])[0]
+            category = (q.get("category") or [""])[0]
+            raw_limit = (q.get("limit") or ["20"])[0]
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                await self._send_json(writer, 400, {"error": "Invalid limit parameter"})
+                return
+            with self._open_memory_store() as ms:
+                items = ms.recall(query=query, category=category, limit=limit)
+                mem_stats = ms.stats()
+            await self._send_json(writer, 200, {"memories": items, "stats": mem_stats})
+            return
+
+        if method == "POST" and path == "/api/memories":
+            payload = _parse_json_object(raw_body)
+            content = str(payload.get("content") or "").strip()
+            if not content:
+                await self._send_json(writer, 400, {"error": "content is required"})
+                return
+            raw_imp = payload.get("importance", 3)
+            try:
+                importance = int(raw_imp)
+            except (TypeError, ValueError):
+                await self._send_json(writer, 400, {"error": "importance must be an integer"})
+                return
+            with self._open_memory_store() as ms:
+                res = ms.remember(
+                    content=content,
+                    category=str(payload.get("category") or "fact"),
+                    tags=payload.get("tags"),
+                    source=str(payload.get("source") or "web_ui"),
+                    importance=importance,
+                )
+                mem_stats = ms.stats()
+            await self._send_json(writer, 200, {**res, "stats": mem_stats})
+            return
+
+        if method == "POST" and path == "/api/memories/delete":
+            payload = _parse_json_object(raw_body)
+            mem_id = str(payload.get("id") or "").strip()
+            if not mem_id:
+                await self._send_json(writer, 400, {"error": "id is required"})
+                return
+            with self._open_memory_store() as ms:
+                deleted = ms.forget(mem_id)
+                mem_stats = ms.stats()
+            await self._send_json(
+                writer,
+                200 if deleted else 404,
+                {"deleted": deleted, "id": mem_id, "stats": mem_stats},
             )
             return
 
@@ -1310,6 +1446,12 @@ WEB_UI_HTML = """<!doctype html>
     <div id="uploadedFiles"></div>
     <div class="section-title">导出成品（点击下载）</div>
     <div id="exportedFiles"></div>
+    <div class="row" style="justify-content:space-between;">
+      <div class="section-title" style="margin:0;">本地知识库与长期记忆</div>
+      <button class="sec" style="padding:2px 7px;font-size:11px;" onclick="addMemoryPrompt()">+ 记一条</button>
+    </div>
+    <div id="knowledgeStats" style="font-size:12px;color:var(--muted);"></div>
+    <div id="memoryList"></div>
     <div class="section-title">已挂载 MCP 工具</div>
     <div id="toolPills"></div>
   </aside>
@@ -1505,6 +1647,8 @@ WEB_UI_HTML = """<!doctype html>
       }
       renderUploadedFiles(data.uploaded_files || []);
       renderExportedFiles(data.exported_files || []);
+      renderKnowledgeStats(data.knowledge_stats || null);
+      fetchMemories();
       const sl = document.getElementById("sessionList");
       sl.innerHTML = "";
       const sessions = data.sessions || [];
@@ -1785,6 +1929,69 @@ WEB_UI_HTML = """<!doctype html>
         chip.appendChild(btn);
         el.appendChild(chip);
       }
+    }
+
+    function renderKnowledgeStats(ks) {
+      const el = document.getElementById("knowledgeStats");
+      if (!el || !ks) return;
+      const docs = Number(ks.total_documents || 0);
+      const mems = Number((ks.memory && ks.memory.total_memories) || 0);
+      const kb = Math.max(0, Math.round(Number(ks.db_size_bytes || 0) / 1024));
+      el.textContent = `已索引 ${docs} 篇文档 · ${mems} 条记忆 · DB ${kb} KB`;
+    }
+
+    async function fetchMemories() {
+      const el = document.getElementById("memoryList");
+      if (!el) return;
+      const res = await fetch("/api/memories?limit=20");
+      if (!res.ok) return;
+      const data = await res.json();
+      const items = data.memories || [];
+      el.innerHTML = "";
+      if (!items.length) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "font-size:12px;color:var(--muted);";
+        empty.textContent = "暂无长期记忆";
+        el.appendChild(empty);
+        return;
+      }
+      for (const m of items) {
+        const chip = document.createElement("div");
+        chip.className = "file-chip";
+        const span = document.createElement("span");
+        span.title = `[${m.category}] 重要度 ${m.importance}`;
+        const text = String(m.content || "");
+        span.textContent = `[${m.category}] ${text.length > 36 ? text.slice(0, 36) + "…" : text}`;
+        const btn = document.createElement("button");
+        btn.textContent = "×";
+        btn.addEventListener("click", () => deleteMemory(m.id));
+        chip.appendChild(span);
+        chip.appendChild(btn);
+        el.appendChild(chip);
+      }
+    }
+
+    async function addMemoryPrompt() {
+      const content = (prompt("输入要长期记住的内容（跨会话生效）：") || "").trim();
+      if (!content) return;
+      const category = (prompt("分类（preference / fact / project / decision / insight）：", "fact") || "fact").trim();
+      const res = await fetch("/api/memories", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({content, category})
+      });
+      if (res.ok) {
+        await fetchStatus();
+      }
+    }
+
+    async function deleteMemory(id) {
+      await fetch("/api/memories/delete", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({id})
+      });
+      await fetchStatus();
     }
 
     async function uploadFiles(fileList) {

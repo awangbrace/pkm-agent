@@ -1,13 +1,15 @@
 """Standard MCP stdio JSON-RPC 2.0 server for multi-source, multi-format local documents.
 
-Exposes 6 orthogonal tools:
-- Read-only: list_notes, search_notes, read_note (.md/.txt/.pdf/.docx/.pptx)
-- Write (sandboxed): write_draft (drafts/ only), export_document (exports/ only), propose_git_patch (isolated Git branch only)
+Exposes 9 orthogonal tools:
+- Read-only: list_notes, search_notes, read_note (.md/.txt/.pdf/.docx/.pptx), recall_memory
+- Write (sandboxed): write_draft (drafts/ only), save_knowledge (knowledge/ only, SHA-256 dedup), remember (SQLite + MEMORY.md), export_document (exports/ only), propose_git_patch (isolated Git branch only)
 """
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -17,7 +19,8 @@ from typing import Any
 
 from pkm_agent import __version__
 from pkm_agent.mcp_server.exporter import default_templates_dir, export_document as _export_document
-from pkm_agent.mcp_server.indexer import VaultIndexer
+from pkm_agent.mcp_server.indexer import VaultIndexer, parse_frontmatter
+from pkm_agent.memory import VALID_MEMORY_CATEGORIES, MemoryStore
 
 
 SERVER_INFO = {"name": "pkm-document-server", "version": __version__}
@@ -109,6 +112,62 @@ TOOLS_CATALOG: list[dict[str, Any]] = [
             "required": ["branch", "rel_path", "new_content", "commit_msg"],
         },
     },
+    {
+        "name": "save_knowledge",
+        "description": "将整理好的结论或已有笔记/草稿归档沉淀到长期知识库 knowledge/<domain>/ 目录（自动补全 YAML Frontmatter 并基于 SHA-256 去重）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "知识文档标题"},
+                "domain": {"type": "string", "default": "general", "description": "领域/主题目录名（单层安全目录名）"},
+                "content": {"type": "string", "description": "要归档的 Markdown 正文（与 source_rel_path 二选一）"},
+                "source_rel_path": {"type": "string", "description": "可选：直接晋升/归档已有文档或草稿的相对路径"},
+                "filename": {"type": "string", "description": "可选输出文件名（默认由标题生成 .md）"},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "可选标签列表"},
+                "summary": {"type": "string", "description": "可选一句话摘要"},
+                "status": {
+                    "type": "string",
+                    "enum": ["raw", "curated", "evergreen"],
+                    "default": "curated",
+                    "description": "知识成熟度状态",
+                },
+                "overwrite": {"type": "boolean", "default": False, "description": "发现同内容/同名时是否强制覆盖"},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "remember",
+        "description": "记录一条跨会话长期记忆（用户偏好、项目事实、关键决策、洞察），持久化至本地 knowledge.db 并同步为可读的 memory/MEMORY.md。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string", "description": "要长期记住的简洁事实或偏好"},
+                "category": {
+                    "type": "string",
+                    "enum": list(VALID_MEMORY_CATEGORIES),
+                    "default": "fact",
+                    "description": "记忆分类",
+                },
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "可选标签列表"},
+                "importance": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3, "description": "重要度 1-5"},
+                "source": {"type": "string", "description": "可选来源路径或会话说明"},
+            },
+            "required": ["content"],
+        },
+    },
+    {
+        "name": "recall_memory",
+        "description": "检索跨会话长期记忆（FTS5 + 中文子串混合检索）；留空 query 时按重要度与更新时间列出最新记忆。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "default": "", "description": "检索关键词（留空列出最新重要记忆）"},
+                "category": {"type": "string", "default": "", "description": "可选分类过滤"},
+                "limit": {"type": "integer", "default": 10, "description": "最多返回条数"},
+            },
+        },
+    },
 ]
 
 
@@ -134,10 +193,143 @@ def _write_draft(indexer: VaultIndexer, filename: str, content: str) -> str:
     if not target.is_relative_to(drafts_dir):
         raise PermissionError(f"Draft path escaped drafts/: {filename}")
     target.write_text(content, encoding="utf-8")
-    indexer.rebuild()
+    indexer.ensure_fresh()
     return json.dumps(
         {"status": "written", "rel_path": target.relative_to(indexer.workspace_root).as_posix(), "chars": len(content)},
         ensure_ascii=False,
+    )
+
+
+def _save_knowledge(
+    indexer: VaultIndexer,
+    *,
+    title: str,
+    domain: str = "general",
+    content: str = "",
+    source_rel_path: str = "",
+    filename: str = "",
+    tags: list[str] | str | None = None,
+    summary: str = "",
+    status: str = "curated",
+    overwrite: bool = False,
+) -> str:
+    clean_title = str(title or "").strip()
+    if not clean_title:
+        raise ValueError("title is required")
+
+    body = str(content or "")
+    if not body.strip() and source_rel_path:
+        body = indexer.read_note(source_rel_path)
+    if not body.strip():
+        raise ValueError("content or source_rel_path is required")
+
+    # Strip existing frontmatter from promoted source so we write one clean normalized header
+    existing_meta, stripped_body = parse_frontmatter(body, fallback_title=clean_title)
+    norm_body = stripped_body.strip()
+    if not norm_body:
+        norm_body = body.strip()
+
+    body_hash = hashlib.sha256(norm_body.encode("utf-8")).hexdigest()
+
+    safe_domain = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff_-]+", "_", str(domain or "general").strip()).strip("._") or "general"
+    raw_fname = str(filename or "").strip()
+    if not raw_fname:
+        slug = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff_-]+", "_", clean_title).strip("._") or body_hash[:10]
+        raw_fname = f"{slug[:60]}.md"
+    clean_name = Path(raw_fname.replace("\\", "/")).name
+    clean_name = re.sub(r'[\x00-\x1f<>:"/\\|?*]+', "_", clean_name).strip()
+    if not clean_name or clean_name in {".", ".."}:
+        raise ValueError(f"Invalid knowledge filename: {filename}")
+    if not clean_name.lower().endswith(".md"):
+        clean_name += ".md"
+
+    norm_status = str(status or "curated").strip().lower()
+    if norm_status not in {"raw", "curated", "evergreen"}:
+        norm_status = "curated"
+
+    if tags is None:
+        raw_tags = existing_meta.get("tags", [])
+    else:
+        raw_tags = tags
+    if isinstance(raw_tags, str):
+        tag_list = [t.strip() for t in raw_tags.split(",") if t.strip()]
+    else:
+        tag_list = [str(t).strip() for t in (raw_tags or []) if str(t).strip()]
+
+    first_line = next((ln.strip() for ln in norm_body.splitlines() if ln.strip()), "")
+    clean_summary = str(summary or existing_meta.get("summary") or first_line[:120]).strip()
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    ws_root = indexer.workspace_root.resolve()
+    knowledge_root = (ws_root / "knowledge").resolve()
+    domain_dir = (knowledge_root / safe_domain).resolve()
+    if not domain_dir.is_relative_to(knowledge_root):
+        raise PermissionError(f"Domain escaped knowledge/: {domain}")
+    target = (domain_dir / clean_name).resolve()
+    if not target.is_relative_to(domain_dir):
+        raise PermissionError(f"Knowledge path escaped knowledge/{safe_domain}/: {filename}")
+
+    if not overwrite:
+        # Check exact file hash matches in index AND normalized body hash matches in existing knowledge/ files
+        dup_paths: list[str] = []
+        for match in indexer.find_by_hash(body_hash):
+            if match["rel_path"].startswith("knowledge/"):
+                dup_paths.append(match["rel_path"])
+        if knowledge_root.is_dir():
+            for existing_md in sorted(knowledge_root.rglob("*.md")):
+                rel_ex = existing_md.relative_to(ws_root).as_posix()
+                if rel_ex in dup_paths:
+                    continue
+                try:
+                    ex_raw = existing_md.read_text(encoding="utf-8", errors="replace")
+                    ex_meta, ex_body = parse_frontmatter(ex_raw, fallback_title=existing_md.stem)
+                    ex_hash = str(ex_meta.get("content_hash") or "").strip()
+                    if not ex_hash:
+                        ex_hash = hashlib.sha256(ex_body.strip().encode("utf-8")).hexdigest()
+                    if ex_hash == body_hash:
+                        dup_paths.append(rel_ex)
+                except OSError:
+                    continue
+        if dup_paths:
+            return json.dumps(
+                {
+                    "status": "duplicate_skipped",
+                    "existing_paths": dup_paths,
+                    "content_hash": body_hash,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+
+    domain_dir.mkdir(parents=True, exist_ok=True)
+    tags_yaml = "[" + ", ".join(json.dumps(t, ensure_ascii=False) for t in tag_list) + "]"
+    frontmatter_lines = [
+        "---",
+        f"title: {json.dumps(clean_title, ensure_ascii=False)}",
+        f"domain: {json.dumps(safe_domain, ensure_ascii=False)}",
+        f"tags: {tags_yaml}",
+        f"status: {norm_status}",
+        f"summary: {json.dumps(clean_summary, ensure_ascii=False)}",
+        f"updated: {today_str}",
+        f"content_hash: {json.dumps(body_hash, ensure_ascii=False)}",
+    ]
+    if source_rel_path:
+        frontmatter_lines.append(f"source: {json.dumps(source_rel_path, ensure_ascii=False)}")
+    frontmatter_lines.append("---")
+
+    full_md = "\n".join(frontmatter_lines) + "\n\n" + norm_body + "\n"
+    target.write_text(full_md, encoding="utf-8")
+    indexer.ensure_fresh()
+    return json.dumps(
+        {
+            "status": "saved",
+            "rel_path": target.relative_to(ws_root).as_posix(),
+            "domain": safe_domain,
+            "content_hash": body_hash,
+            "chars": len(full_md),
+        },
+        ensure_ascii=False,
+        indent=2,
     )
 
 
@@ -216,10 +408,22 @@ def _propose_git_patch(
     finally:
         if orig_branch and orig_branch != branch and orig_branch != "HEAD":
             _run_git(indexer.vault_root, "checkout", orig_branch)
-        indexer.rebuild()
+        indexer.ensure_fresh()
 
 
-def handle_tool_call(indexer: VaultIndexer, name: str, args: dict[str, Any]) -> tuple[str, bool]:
+def _lazy_memory_store(indexer: VaultIndexer) -> MemoryStore:
+    return MemoryStore(
+        db_path=indexer.db_path,
+        mirror_path=indexer.workspace_root / "memory" / "MEMORY.md",
+    )
+
+
+def handle_tool_call(
+    indexer: VaultIndexer,
+    name: str,
+    args: dict[str, Any],
+    memory_store: MemoryStore | None = None,
+) -> tuple[str, bool]:
     try:
         if name == "list_notes":
             items = indexer.list_notes(
@@ -253,6 +457,56 @@ def handle_tool_call(indexer: VaultIndexer, name: str, args: dict[str, Any]) -> 
             if not filename or not content:
                 return "Missing required parameters: filename and content", True
             return _write_draft(indexer, filename, content), False
+
+        if name == "save_knowledge":
+            title = str(args.get("title", "")).strip()
+            if not title:
+                return "Missing required parameter: title", True
+            return _save_knowledge(
+                indexer,
+                title=title,
+                domain=str(args.get("domain", "general")),
+                content=str(args.get("content", "")),
+                source_rel_path=str(args.get("source_rel_path", "")).strip(),
+                filename=str(args.get("filename", "")).strip(),
+                tags=args.get("tags"),
+                summary=str(args.get("summary", "")).strip(),
+                status=str(args.get("status", "curated")).strip(),
+                overwrite=bool(args.get("overwrite", False)),
+            ), False
+
+        if name == "remember":
+            content = str(args.get("content", "")).strip()
+            if not content:
+                return "Missing required parameter: content", True
+            owns_store = memory_store is None
+            store = memory_store if memory_store is not None else _lazy_memory_store(indexer)
+            try:
+                res = store.remember(
+                    content=content,
+                    category=str(args.get("category", "fact")),
+                    tags=args.get("tags"),
+                    source=str(args.get("source", "")),
+                    importance=int(args.get("importance", 3)),
+                )
+            finally:
+                if owns_store:
+                    store.close()
+            return json.dumps(res, ensure_ascii=False, indent=2), False
+
+        if name == "recall_memory":
+            owns_store = memory_store is None
+            store = memory_store if memory_store is not None else _lazy_memory_store(indexer)
+            try:
+                items = store.recall(
+                    query=str(args.get("query", "")),
+                    category=str(args.get("category", "")),
+                    limit=int(args.get("limit", 10)),
+                )
+            finally:
+                if owns_store:
+                    store.close()
+            return json.dumps(items, ensure_ascii=False, indent=2), False
 
         if name == "export_document":
             filename = str(args.get("filename", "")).strip()
@@ -310,71 +564,83 @@ def serve_stdio(
     vault_dir: Path | None = None,
     source_files: list[Path] | None = None,
     workspace_dir: Path | None = None,
+    db_path: Path | None = None,
 ) -> None:
+    effective_db: str | Path = db_path.resolve() if db_path is not None else ":memory:"
     indexer = VaultIndexer(
         vault_root=vault_dir,
+        db_path=effective_db,
         source_files=source_files,
         workspace_root=workspace_dir,
     )
+    memory_store = MemoryStore(
+        db_path=effective_db,
+        mirror_path=indexer.workspace_root / "memory" / "MEMORY.md",
+    )
     print(
-        f"[pkm-server] Indexed sources: vault={vault_dir} files={len(source_files or [])} workspace={indexer.workspace_root}",
+        f"[pkm-server] Indexed sources: vault={vault_dir} files={len(source_files or [])} "
+        f"workspace={indexer.workspace_root} db={indexer.db_path}",
         file=sys.stderr,
         flush=True,
     )
 
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except json.JSONDecodeError as exc:
-            send_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
-            continue
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as exc:
+                send_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
+                continue
 
-        req_id = req.get("id")
-        method = req.get("method", "")
-        params = req.get("params") or {}
+            req_id = req.get("id")
+            method = req.get("method", "")
+            params = req.get("params") or {}
 
-        if req_id is None:
-            continue
+            if req_id is None:
+                continue
 
-        if method == "initialize":
-            send_json(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocolVersion": PROTOCOL_VERSION,
-                        "capabilities": {"tools": {}},
-                        "serverInfo": SERVER_INFO,
-                    },
-                }
-            )
-        elif method == "tools/list":
-            send_json({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_CATALOG}})
-        elif method == "tools/call":
-            tool_name = params.get("name", "")
-            tool_args = params.get("arguments") or {}
-            text, is_error = handle_tool_call(indexer, tool_name, tool_args)
-            send_json(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": text}],
-                        "isError": is_error,
-                    },
-                }
-            )
-        else:
-            send_json(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": f"Method not found: {method}"},
-                }
-            )
+            if method == "initialize":
+                send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": PROTOCOL_VERSION,
+                            "capabilities": {"tools": {}},
+                            "serverInfo": SERVER_INFO,
+                        },
+                    }
+                )
+            elif method == "tools/list":
+                send_json({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_CATALOG}})
+            elif method == "tools/call":
+                tool_name = params.get("name", "")
+                tool_args = params.get("arguments") or {}
+                text, is_error = handle_tool_call(indexer, tool_name, tool_args, memory_store=memory_store)
+                send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": text}],
+                            "isError": is_error,
+                        },
+                    }
+                )
+            else:
+                send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32601, "message": f"Method not found: {method}"},
+                    }
+                )
+    finally:
+        memory_store.close()
+        indexer.close()
 
 
 def main() -> None:
@@ -382,11 +648,13 @@ def main() -> None:
     parser.add_argument("--vault", default=None, help="Optional local folder path (plain folder or WizNote Git mirror)")
     parser.add_argument("--files", nargs="*", default=[], help="Optional explicit list of local files (.md/.txt/.pdf/.docx/.pptx)")
     parser.add_argument("--workspace", default=None, help="Fallback workspace directory for drafts/ and exports/ when --vault is omitted")
+    parser.add_argument("--db", default=None, help="Optional persistent SQLite knowledge database path (e.g. .agent_state/knowledge.db)")
     args = parser.parse_args()
     vault_path = Path(args.vault) if args.vault else None
     file_paths = [Path(f) for f in args.files] if args.files else []
     ws_path = Path(args.workspace) if args.workspace else None
-    serve_stdio(vault_dir=vault_path, source_files=file_paths, workspace_dir=ws_path)
+    db_path = Path(args.db) if args.db else None
+    serve_stdio(vault_dir=vault_path, source_files=file_paths, workspace_dir=ws_path, db_path=db_path)
 
 
 if __name__ == "__main__":

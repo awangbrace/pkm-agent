@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 
 from pkm_agent.llm.client import create_llm_client
+from pkm_agent.memory import MemoryStore
 from pkm_agent.models import AgentConfig
 from pkm_agent.runtime.context import ContextManager
 from pkm_agent.runtime.guardrails import AutoApprovalHandler, CLIApprovalHandler, HITLInterceptor
@@ -21,9 +22,9 @@ from pkm_agent.tools.mcp_client import MCPClientManager
 
 SYSTEM_PROMPT = """你是一个数据源无关的个人研究与知识整理 Agent，支持本地文件夹（普通目录或 WizNote 镜像）、指定文件列表（.md/.txt/.pdf/.docx/.pptx）以及飞书云文档。
 工作原则：
-1. 回答或整理前，必须先使用 list_notes / search_notes 或飞书工具（feishu_scan_tree / feishu_read_doc）定位候选文档，并用 read_note 核对原文。
+1. 回答或整理前，必须先使用 list_notes / search_notes 或飞书工具（feishu_scan_tree / feishu_read_doc）定位候选文档，并用 read_note 核对原文；涉及用户偏好、项目背景或历史决策时优先用 recall_memory 检索长期记忆。
 2. 所有来自知识源的结论必须标注来源路径或文档链接（例如 `projects/wiznote_mirror.md` 或 `files/report.pdf`）；源内无记录时明确说明，绝不编造。
-3. 生成新草稿优先使用 write_draft 写入 drafts/；需要输出 Word/PPT/PDF/HTML/Markdown 成品时使用 export_document 写入 exports/；仅在挂载本地 Git 仓库且确需修改历史笔记时使用 propose_git_patch 提交到独立 agent/* 分支，绝不尝试直接修改 main/master。
+3. 生成临时草稿使用 write_draft 写入 drafts/；值得长期沉淀的整理结论或已有笔记使用 save_knowledge 归档至 knowledge/<domain>/（自动去重）；跨会话复用的偏好、项目事实或决策使用 remember 写入长期记忆（同步至 memory/MEMORY.md）；需要输出 Word/PPT/PDF/HTML/Markdown 成品时使用 export_document 写入 exports/；仅在挂载本地 Git 仓库且确需修改历史笔记时使用 propose_git_patch 提交到独立 agent/* 分支，绝不尝试直接修改 main/master。
 4. 如果人工确认（HITL）拒绝了某次写操作并给出反馈，严格按反馈修正方案后继续。"""
 
 
@@ -79,10 +80,19 @@ async def _run_cli(args: argparse.Namespace) -> int:
     if matched_cmd:
         print(f"[pkm-agent] Expanded slash command: /{matched_cmd}")
 
+    db_path = (state_dir / "knowledge.db").resolve()
     mcp = MCPClientManager()
     src_dir = str(Path(__file__).resolve().parents[1])
     try:
-        pkm_cmd = [sys.executable, "-m", "pkm_agent.mcp_server.pkm_server", "--workspace", str(workspace_dir)]
+        pkm_cmd = [
+            sys.executable,
+            "-m",
+            "pkm_agent.mcp_server.pkm_server",
+            "--workspace",
+            str(workspace_dir),
+            "--db",
+            str(db_path),
+        ]
         if vault_path is not None:
             pkm_cmd.extend(["--vault", str(vault_path)])
         if file_paths:
@@ -136,7 +146,9 @@ async def _run_cli(args: argparse.Namespace) -> int:
 
         handler = AutoApprovalHandler(approve=True) if args.auto_approve else CLIApprovalHandler()
         guardrails = HITLInterceptor(handler=handler, auto_approve_low_write=args.auto_approve_drafts)
-        full_system_prompt = SYSTEM_PROMPT + skill_loader.build_catalog_prompt()
+        with MemoryStore(db_path=db_path, mirror_path=workspace_dir / "memory" / "MEMORY.md") as mem_store:
+            mem_summary = mem_store.build_prompt_summary()
+        full_system_prompt = SYSTEM_PROMPT + skill_loader.build_catalog_prompt() + mem_summary
         context = ContextManager(system_prompt=full_system_prompt, session=session, tmp_dir=state_dir / "tmp")
         loop = create_engine(getattr(args, "engine", "react"), 
             llm=llm,

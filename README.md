@@ -20,6 +20,9 @@
   - **导出成品列表与一键下载**（`GET /api/exports` + `GET /api/exports/download/<filename>`，RFC 5987 中文文件名兼容与路径穿越防护，任务完成后通过 SSE 自动刷新）。
   - 可视化树状分叉与实时 HITL 审批卡片。
 - **飞书云文档 11 工具双向 MCP + 免公网 IP 长连接机器人**：支持读取、递归扫描目录树、列出知识库空间、搜索文档、同步入库、创建云文档（支持代码块与有序列表）、追加内容、重命名节点、建目录、带 JSONL 事务日志的安全移动与容错逆序回滚（严禁删除接口）；机器人默认采用 `lark-oapi` WebSocket 长连接，支持飞书内 `/approve <id>`、`/reject <id> 原因`、`/new`、`/status`。
+- **本地持久化知识库 & 跨会话长期记忆（Phase 1 + Phase 2）**：
+  - 索引持久化至 `.agent_state/knowledge.db`（SQLite WAL + FTS5 + SHA-256 内容哈希），冷启动跳过未变更文件零重解析；删除 `knowledge.db` 后可从本地原文件与 `memory/MEMORY.md` 无损重建。
+  - 新增 `save_knowledge`（`LOW_WRITE`，将草稿/结论归档至 `knowledge/<domain>/` 并基于 SHA-256 自动去重）、`remember`（`LOW_WRITE`）与 `recall_memory`（`READ_ONLY`）跨会话记忆工具，并同步写入人类可读的 `memory/MEMORY.md`。
 - **渐进式 `SKILL.md` + 斜杠命令 + 离线评测**：按需通过 `load_skill` 加载 `skills/*/SKILL.md`；支持 `/curate`、`/brief`、`/feishu-tidy` 斜杠模板展开；内置 `evals/runner.py` 与 9 条黄金评测集（覆盖 Markdown/DOCX/PDF 检索、拒答防幻觉、技能加载与 `export_document` 导出校验）。
 
 ## 快速开始

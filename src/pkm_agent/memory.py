@@ -1,0 +1,430 @@
+"""Cross-session long-term memory store backed by SQLite FTS5 + Markdown mirror (`memory/MEMORY.md`).
+
+Design goals:
+- Zero third-party dependencies (pure Python stdlib sqlite3 + hashlib + json).
+- Source of truth stays human-readable: whenever memories mutate, a clean `MEMORY.md`
+  mirror is updated. If `knowledge.db` is deleted, `MemoryStore` transparently restores
+  all records from `MEMORY.md`.
+- Deduplication by SHA-256 of `(category, normalized_content)` merges tags and keeps the
+  highest importance instead of creating duplicates.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import sqlite3
+from typing import Any
+import uuid
+
+
+VALID_MEMORY_CATEGORIES: tuple[str, ...] = (
+    "preference",
+    "fact",
+    "project",
+    "decision",
+    "insight",
+)
+
+_MEMORY_COMMENT_RE = re.compile(r"<!--\s*mem:(\{.*?\})\s*-->\s*$")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _normalize_tags(tags: list[str] | str | None) -> list[str]:
+    if not tags:
+        return []
+    raw_items = [tags] if isinstance(tags, str) else list(tags)
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in raw_items:
+        for part in str(item).split(","):
+            clean = part.strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                result.append(clean)
+    return result
+
+
+class MemoryStore:
+    """Persistent cross-session memory backed by SQLite FTS5 and a lossless Markdown mirror."""
+
+    def __init__(
+        self,
+        db_path: str | Path = ":memory:",
+        mirror_path: Path | None = None,
+    ) -> None:
+        self.db_path = str(db_path)
+        self.mirror_path: Path | None = Path(mirror_path).resolve() if mirror_path is not None else None
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.row_factory = sqlite3.Row
+        if self.db_path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode=WAL;")
+            self.conn.execute("PRAGMA busy_timeout=5000;")
+        self._init_schema()
+        if self._count_rows() == 0 and self.mirror_path is not None and self.mirror_path.is_file():
+            self.sync_from_markdown()
+
+    def __enter__(self) -> MemoryStore:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
+    def _init_schema(self) -> None:
+        cur = self.conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memories (
+                id TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                content TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                source TEXT NOT NULL,
+                content_hash TEXT NOT NULL UNIQUE,
+                importance INTEGER NOT NULL DEFAULT 3,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                id UNINDEXED,
+                category,
+                tags,
+                content,
+                tokenize = 'unicode61'
+            )
+            """
+        )
+        self.conn.commit()
+
+    def _count_rows(self) -> int:
+        row = self.conn.execute("SELECT COUNT(*) AS cnt FROM memories").fetchone()
+        return int(row["cnt"]) if row else 0
+
+    @staticmethod
+    def _compute_hash(category: str, content: str) -> str:
+        norm = f"{category}:{content.strip()}"
+        return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        tags = _normalize_tags(str(row["tags"] or ""))
+        return {
+            "id": str(row["id"]),
+            "category": str(row["category"]),
+            "content": str(row["content"]),
+            "tags": tags,
+            "source": str(row["source"]),
+            "content_hash": str(row["content_hash"]),
+            "importance": int(row["importance"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def _upsert_fts(self, cur: sqlite3.Cursor, mem_id: str, category: str, tags_str: str, content: str) -> None:
+        cur.execute("DELETE FROM memories_fts WHERE id = ?", (mem_id,))
+        cur.execute(
+            "INSERT INTO memories_fts VALUES (?, ?, ?, ?)",
+            (mem_id, category, tags_str, content),
+        )
+
+    def remember(
+        self,
+        content: str,
+        category: str = "fact",
+        tags: list[str] | str | None = None,
+        source: str = "",
+        importance: int = 3,
+    ) -> dict[str, Any]:
+        clean_content = str(content or "").strip()
+        if not clean_content:
+            raise ValueError("Memory content cannot be empty.")
+
+        norm_cat = str(category or "fact").strip().lower()
+        if norm_cat not in VALID_MEMORY_CATEGORIES:
+            norm_cat = "fact"
+        clamped_imp = max(1, min(int(importance), 5))
+        new_tags = _normalize_tags(tags)
+        clean_source = str(source or "").strip()
+        content_hash = self._compute_hash(norm_cat, clean_content)
+        now_iso = _utc_now_iso()
+
+        cur = self.conn.cursor()
+        existing = cur.execute(
+            "SELECT * FROM memories WHERE content_hash = ?",
+            (content_hash,),
+        ).fetchone()
+
+        if existing is not None:
+            merged_tags = _normalize_tags(_normalize_tags(existing["tags"]) + new_tags)
+            tags_str = ", ".join(merged_tags)
+            merged_imp = max(int(existing["importance"]), clamped_imp)
+            merged_src = str(existing["source"] or clean_source)
+            cur.execute(
+                """
+                UPDATE memories
+                SET tags = ?, source = ?, importance = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (tags_str, merged_src, merged_imp, now_iso, existing["id"]),
+            )
+            self._upsert_fts(cur, str(existing["id"]), norm_cat, tags_str, clean_content)
+            self.conn.commit()
+            self._write_markdown_mirror()
+            updated_row = cur.execute("SELECT * FROM memories WHERE id = ?", (existing["id"],)).fetchone()
+            assert updated_row is not None
+            return {"status": "updated_existing", "memory": self._row_to_dict(updated_row)}
+
+        mem_id = f"mem_{uuid.uuid4().hex[:8]}"
+        tags_str = ", ".join(new_tags)
+        cur.execute(
+            """
+            INSERT INTO memories (id, category, content, tags, source, content_hash, importance, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (mem_id, norm_cat, clean_content, tags_str, clean_source, content_hash, clamped_imp, now_iso, now_iso),
+        )
+        self._upsert_fts(cur, mem_id, norm_cat, tags_str, clean_content)
+        self.conn.commit()
+        self._write_markdown_mirror()
+        inserted = cur.execute("SELECT * FROM memories WHERE id = ?", (mem_id,)).fetchone()
+        assert inserted is not None
+        return {"status": "remembered", "memory": self._row_to_dict(inserted)}
+
+    def recall(
+        self,
+        query: str = "",
+        category: str = "",
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        norm_cat = str(category or "").strip().lower()
+        lim = max(1, min(int(limit), 100))
+        tokens = [t.strip() for t in re.split(r"\s+", str(query or "").strip()) if t.strip()]
+
+        if not tokens:
+            clauses = ["1=1"]
+            params: list[Any] = []
+            if norm_cat:
+                clauses.append("category = ?")
+                params.append(norm_cat)
+            params.append(lim)
+            rows = self.conn.execute(
+                f"SELECT * FROM memories WHERE {' AND '.join(clauses)} "
+                "ORDER BY importance DESC, updated_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [self._row_to_dict(r) for r in rows]
+
+        hits: dict[str, dict[str, Any]] = {}
+        fts_query = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in tokens)
+        try:
+            sql = """
+                SELECT m.*
+                FROM memories_fts
+                JOIN memories m ON m.id = memories_fts.id
+                WHERE memories_fts MATCH ?
+            """
+            params = [fts_query]
+            if norm_cat:
+                sql += " AND m.category = ?"
+                params.append(norm_cat)
+            sql += " ORDER BY bm25(memories_fts), m.importance DESC LIMIT ?"
+            params.append(lim)
+            for row in self.conn.execute(sql, params).fetchall():
+                hits[str(row["id"])] = self._row_to_dict(row)
+        except sqlite3.OperationalError:
+            pass
+
+        if len(hits) < lim:
+            like_clauses: list[str] = []
+            params = []
+            for tok in tokens:
+                like_val = f"%{_escape_like(tok)}%"
+                like_clauses.append(
+                    "(content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\')"
+                )
+                params.extend([like_val, like_val, like_val])
+            sql = f"SELECT * FROM memories WHERE ({' OR '.join(like_clauses)})"
+            if norm_cat:
+                sql += " AND category = ?"
+                params.append(norm_cat)
+            sql += " ORDER BY importance DESC, updated_at DESC LIMIT ?"
+            params.append(lim)
+            for row in self.conn.execute(sql, params).fetchall():
+                hits.setdefault(str(row["id"]), self._row_to_dict(row))
+
+        return list(hits.values())[:lim]
+
+    def forget(self, memory_id: str) -> bool:
+        mid = str(memory_id or "").strip()
+        if not mid:
+            return False
+        cur = self.conn.cursor()
+        cur.execute("DELETE FROM memories WHERE id = ?", (mid,))
+        deleted = cur.rowcount > 0
+        if deleted:
+            cur.execute("DELETE FROM memories_fts WHERE id = ?", (mid,))
+            self.conn.commit()
+            if self.mirror_path is not None and self.mirror_path.is_file():
+                self._write_markdown_mirror()
+        return deleted
+
+    def stats(self) -> dict[str, Any]:
+        total = self._count_rows()
+        by_cat: dict[str, int] = {}
+        for row in self.conn.execute(
+            "SELECT category, COUNT(*) AS cnt FROM memories GROUP BY category ORDER BY cnt DESC, category ASC"
+        ).fetchall():
+            by_cat[str(row["category"])] = int(row["cnt"])
+        return {
+            "total_memories": total,
+            "by_category": by_cat,
+            "mirror_path": str(self.mirror_path) if self.mirror_path is not None else "",
+        }
+
+    def build_prompt_summary(self, limit: int = 12, max_chars: int = 1600) -> str:
+        items = self.recall(limit=limit)
+        if not items:
+            return ""
+        header = "\n已积累的长期记忆（跨会话有效，如需更多请调用 recall_memory）："
+        lines = [header]
+        used = len(header)
+        for item in items:
+            display = item["content"].replace("\n", " / ")
+            tags_suffix = f" [tags: {', '.join(item['tags'])}]" if item["tags"] else ""
+            line = f"- [{item['category']}] {display}{tags_suffix}"
+            if used + len(line) + 1 > max_chars:
+                break
+            lines.append(line)
+            used += len(line) + 1
+        return "\n".join(lines) if len(lines) > 1 else ""
+
+    def _write_markdown_mirror(self) -> None:
+        if self.mirror_path is None:
+            return
+        rows = self.conn.execute(
+            "SELECT * FROM memories ORDER BY category ASC, importance DESC, updated_at DESC, id ASC"
+        ).fetchall()
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            item = self._row_to_dict(row)
+            grouped.setdefault(item["category"], []).append(item)
+
+        lines: list[str] = [
+            "---",
+            'title: "长期记忆索引"',
+            "domain: memory",
+            "status: evergreen",
+            f'updated: "{_utc_now_iso()}"',
+            "---",
+            "",
+            "# 长期记忆（MEMORY.md）",
+            "",
+            "> 本文件由 `pkm-agent` 自动同步生成，可纳入 Git 版本管理；若 `knowledge.db` 删除，启动时会从此文件无损恢复。",
+            "",
+        ]
+        for cat in VALID_MEMORY_CATEGORIES:
+            cat_items = grouped.get(cat) or []
+            if not cat_items:
+                continue
+            lines.append(f"## {cat}")
+            lines.append("")
+            for it in cat_items:
+                display = it["content"].replace("\n", " / ")
+                meta_payload: dict[str, Any] = {
+                    "id": it["id"],
+                    "category": it["category"],
+                    "tags": it["tags"],
+                    "source": it["source"],
+                    "importance": it["importance"],
+                    "created_at": it["created_at"],
+                    "updated_at": it["updated_at"],
+                }
+                if "\n" in it["content"] or " / " in it["content"]:
+                    meta_payload["content"] = it["content"]
+                comment = json.dumps(meta_payload, ensure_ascii=False, separators=(",", ":"))
+                lines.append(f"- {display} <!-- mem:{comment} -->")
+            lines.append("")
+
+        self.mirror_path.parent.mkdir(parents=True, exist_ok=True)
+        self.mirror_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+
+    def sync_from_markdown(self) -> int:
+        if self.mirror_path is None or not self.mirror_path.is_file():
+            return 0
+        raw_text = self.mirror_path.read_text(encoding="utf-8", errors="replace")
+        cur_cat = "fact"
+        loaded = 0
+        now_iso = _utc_now_iso()
+        cur = self.conn.cursor()
+
+        for raw_line in raw_text.splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("## "):
+                cand = stripped[3:].strip().lower()
+                if cand in VALID_MEMORY_CATEGORIES:
+                    cur_cat = cand
+                continue
+            if not stripped.startswith("- "):
+                continue
+            body_part = stripped[2:].strip()
+            meta: dict[str, Any] = {}
+            m = _MEMORY_COMMENT_RE.search(body_part)
+            if m:
+                try:
+                    decoded = json.loads(m.group(1))
+                    if isinstance(decoded, dict):
+                        meta = decoded
+                except json.JSONDecodeError:
+                    meta = {}
+                body_part = body_part[: m.start()].strip()
+
+            content = str(meta.get("content") if "content" in meta else body_part).strip()
+            if not content:
+                continue
+            category = str(meta.get("category") or cur_cat).strip().lower()
+            if category not in VALID_MEMORY_CATEGORIES:
+                category = "fact"
+            tags = _normalize_tags(meta.get("tags") or [])
+            tags_str = ", ".join(tags)
+            source = str(meta.get("source") or "").strip()
+            importance = max(1, min(int(meta.get("importance") or 3), 5))
+            content_hash = self._compute_hash(category, content)
+            mem_id = str(meta.get("id") or f"mem_{uuid.uuid4().hex[:8]}")
+            created_at = str(meta.get("created_at") or now_iso)
+            updated_at = str(meta.get("updated_at") or created_at)
+
+            cur.execute(
+                """
+                INSERT OR REPLACE INTO memories
+                (id, category, content, tags, source, content_hash, importance, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (mem_id, category, content, tags_str, source, content_hash, importance, created_at, updated_at),
+            )
+            self._upsert_fts(cur, mem_id, category, tags_str, content)
+            loaded += 1
+
+        self.conn.commit()
+        return loaded

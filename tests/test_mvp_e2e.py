@@ -111,7 +111,17 @@ class TestPKMAgentStage2(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(
                 {t.name for t in tools},
-                {"list_notes", "search_notes", "read_note", "write_draft", "export_document", "propose_git_patch"},
+                {
+                    "list_notes",
+                    "search_notes",
+                    "read_note",
+                    "write_draft",
+                    "save_knowledge",
+                    "remember",
+                    "recall_memory",
+                    "export_document",
+                    "propose_git_patch",
+                },
             )
 
             escape_res = await mcp.call_tool("sec_1", "read_note", {"rel_path": "../pyproject.toml"})
