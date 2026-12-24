@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pkm-agent"
-version = "0.8.1"
+version = "0.8.2"
 description = "Source-agnostic personal knowledge base Agent (Folder / File List / Feishu Docs + Multi-Format Parser & Exporter + DeepSeek + Tree Session + HITL + Skills + Evals)"
 requires-python = ">=3.11"
 dependencies = []

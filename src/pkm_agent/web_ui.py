@@ -1451,7 +1451,7 @@ class PKMWebApp:
         await self._send_json(writer, 404, {"error": f"Not found: {method} {path}"})
 
 
-WEB_UI_HTML = """<!doctype html>
+WEB_UI_HTML = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
@@ -1692,7 +1692,7 @@ WEB_UI_HTML = """<!doctype html>
       const data = await res.json();
       if (data.auth_enabled) document.getElementById("logoutBtn").style.display = "inline-block";
       connectSSE();
-      document.getElementById("vaultLabel").textContent = data.vault;
+      document.getElementById("vaultLabel").textContent = data.vault || "工作区模式（未绑定本地目录）";
       document.getElementById("modelBadge").textContent = `${data.config.provider} / ${data.config.model}`;
       const ws = data.feishu_ws || {status: "stopped", detail: ""};
       const wsBadge = document.getElementById("feishuWsBadge");
@@ -1869,6 +1869,15 @@ WEB_UI_HTML = """<!doctype html>
 
     async function openSettings() {
       const res = await fetch("/api/config");
+      if (!res.ok) {
+        let msg = "读取配置失败（HTTP " + res.status + "）";
+        try {
+          const err = await res.json();
+          if (err && err.error) msg = err.error;
+        } catch (_) {}
+        alert(msg);
+        return;
+      }
       const c = await res.json();
       document.getElementById("cfg_vault_dir").value = c.vault_dir || "";
       document.getElementById("cfg_source_files").value = (c.source_files || []).join("\n");
@@ -1949,7 +1958,16 @@ WEB_UI_HTML = """<!doctype html>
         feishu_bot_mode: document.getElementById("cfg_feishu_bot_mode").value,
         feishu_verification_token: document.getElementById("cfg_feishu_vtoken").value,
       };
-      await fetch("/api/config", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload) });
+      const res = await fetch("/api/config", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload) });
+      if (!res.ok) {
+        let msg = "保存配置失败（HTTP " + res.status + "）";
+        try {
+          const err = await res.json();
+          if (err && err.error) msg = err.error;
+        } catch (_) {}
+        alert(msg);
+        return;
+      }
       closeSettings();
       await fetchStatus();
     }

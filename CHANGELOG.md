@@ -2,6 +2,15 @@
 
 All notable changes to `pkm-agent` are documented in this file.
 
+## [0.8.2] - 2026-12-24
+
+### Fixed
+- **修复 Web UI 前端 JS `SyntaxError` 导致卡在「加载中...」与无法打开设置弹窗的严重问题**：`WEB_UI_HTML` 改为原始字符串 `r"""..."""`，防止 `.join("\n")` 与 `.split(/\r?\n/)` 被 Python 提前转义成真实换行破坏浏览器 `<script>` 解析；未绑定本地目录时状态栏友好显示「工作区模式（未绑定本地目录）」，并对设置读写接口补齐错误提示。
+- **修复 macOS 原生 Apple Silicon (`arm64` / M1–M4) 交叉构建脚本**：`scripts/prepare_universal2_venv.py` 跳过构建工具包、直接复用已发布的 `universal2` wheel（如 `lxml`），并通过 `.venv-u2/bin/delocate-fuse` 绝对路径调用融合器；`scripts/build_desktop.py` 增加全包 Mach-O 切片与 `codesign --verify --strict` 严格校验。
+
+### Added
+- 新增自动化前端回归测试 `test_web_ui_html_js_syntax_and_dom_integrity`（校验 `WEB_UI_HTML` 转义、DOM ID/事件函数完整性及 `node --check` 语法检查）。
+
 ## [0.8.1] - 2026-12-24
 
 ### Added

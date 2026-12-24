@@ -7,6 +7,8 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -28,12 +30,12 @@ from pkm_agent.models import AgentConfig, LLMResponse, ToolCall, ToolResult
 from pkm_agent.runtime.context import ContextBudget, ContextManager
 from pkm_agent.runtime.loop import AgentLoop
 from pkm_agent.runtime.session import SessionTree
-from pkm_agent.web_ui import PKMWebApp, WebConfigStore, _detect_lan_ip
+from pkm_agent.web_ui import PKMWebApp, WEB_UI_HTML, WebConfigStore, _detect_lan_ip
 
 
 class TestReviewFixes(unittest.IsolatedAsyncioTestCase):
     def test_version_consistency(self) -> None:
-        self.assertEqual(__version__, "0.8.1")
+        self.assertEqual(__version__, "0.8.2")
         pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
         with pyproject_path.open("rb") as fh:
             pyproject_data = tomllib.load(fh)
@@ -585,6 +587,35 @@ class TestReviewFixes(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(err2, out2)
             self.assertNotIn("target_parent_token", payloads[1])
+
+    def test_web_ui_html_js_syntax_and_dom_integrity(self) -> None:
+        # Ensure raw-string escapes are preserved for the browser
+        self.assertIn('join("\\n")', WEB_UI_HTML)
+        self.assertIn(r"split(/\r?\n/)", WEB_UI_HTML)
+
+        declared_ids = set(re.findall(r'\bid="([^"]+)"', WEB_UI_HTML))
+        used_ids = set(re.findall(r'getElementById\("([^"]+)"\)', WEB_UI_HTML))
+        self.assertEqual(sorted(used_ids - declared_ids), [])
+
+        script_match = re.search(r"<script>(.*)</script>", WEB_UI_HTML, re.DOTALL)
+        self.assertIsNotNone(script_match)
+        js_body = script_match.group(1)
+
+        onclick_fns = set(re.findall(r'onclick="([a-zA-Z0-9_]+)\(', WEB_UI_HTML))
+        onchange_fns = set(re.findall(r'onchange="([a-zA-Z0-9_]+)\(', WEB_UI_HTML))
+        defined_fns = set(re.findall(r"(?:async\s+)?function\s+([a-zA-Z0-9_]+)\s*\(", js_body))
+        self.assertEqual(sorted((onclick_fns | onchange_fns) - defined_fns), [])
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+                tf.write(js_body)
+                js_path = Path(tf.name)
+            try:
+                proc = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 0, msg=f"JS syntax error:\n{proc.stderr}\n{proc.stdout}")
+            finally:
+                js_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

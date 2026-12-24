@@ -81,12 +81,12 @@ updated: 2026-12-23
 
 ```text
 pkm-agent/
-├── pyproject.toml                  # [已实现] v0.8.1，纯标准库零依赖（可选 extra: docs / feishu-ws / all）
+├── pyproject.toml                  # [已实现] v0.8.2，纯标准库零依赖（可选 extra: docs / feishu-ws / all）
 ├── README.md                       # [已实现] 快速启动、桌面版下载、Web/飞书接入与评测指南
 ├── packaging/entry.py              # [已实现] PyInstaller 桌面端统一入口
 ├── scripts/build_desktop.py        # [已实现] 跨平台 --onedir 打包与真机冒烟测试脚本
 ├── docs/
-│   ├── ARCHITECTURE.md             # [已实现] 本设计文档（v0.8.1：含 Phase 1/2 持久化知识库与桌面端打包）
+│   ├── ARCHITECTURE.md             # [已实现] 本设计文档（v0.8.2：含 Phase 1/2 持久化知识库与桌面端打包）
 │   └── DEPLOY_AND_USAGE.md         # [已实现] Linux/Docker 启动、DeepSeek 与飞书长连接部署清单
 ├── templates/                      # [已实现] 默认美观模板（reference.docx A4 + slides_master.pptx 16:9）
 ├── skills/                         # [已实现] 渐进式加载的领域技能包（SKILL.md）

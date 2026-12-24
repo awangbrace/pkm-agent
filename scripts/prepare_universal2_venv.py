@@ -72,12 +72,28 @@ def _scan_single_arch_files(site_dirs: list[Path]) -> list[tuple[Path, set[str]]
     return single
 
 
+_SKIP_DISTS: frozenset[str] = frozenset(
+    {
+        "pkm-agent",
+        "delocate",
+        "pyinstaller",
+        "pyinstaller-hooks-contrib",
+        "altgraph",
+        "macholib",
+        "packaging",
+        "setuptools",
+        "wheel",
+        "pip",
+    }
+)
+
+
 def _build_file_to_dist_map() -> dict[Path, tuple[str, str]]:
     mapping: dict[Path, tuple[str, str]] = {}
     for dist in importlib_metadata.distributions():
         name = str(dist.metadata.get("Name") or "").strip()
         version = str(dist.version or "").strip()
-        if not name or not version or name.lower() == "pkm-agent":
+        if not name or not version or name.lower() in _SKIP_DISTS:
             continue
         files = dist.files or []
         for f in files:
@@ -140,6 +156,13 @@ def _download_wheel(spec: str, dest_dir: Path, platforms: list[str], py_ver: str
     return whls[0]
 
 
+def _delocate_fuse_bin() -> str:
+    cand = Path(sys.executable).parent / "delocate-fuse"
+    if cand.is_file():
+        return str(cand)
+    return "delocate-fuse"
+
+
 def _fuse_distribution(name: str, version: str, py_ver: str, work_root: Path) -> None:
     spec = f"{name}=={version}"
     dist_dir = work_root / f"{name}-{version}"
@@ -149,22 +172,26 @@ def _fuse_distribution(name: str, version: str, py_ver: str, work_root: Path) ->
     fused_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"[u2] Downloading x86_64 & arm64 wheels for {spec} ...", flush=True)
-    x86_whl = _download_wheel(spec, x86_dir, _X86_64_PLATFORMS, py_ver)
     arm_whl = _download_wheel(spec, arm_dir, _ARM64_PLATFORMS, py_ver)
-
-    if x86_whl.name == arm_whl.name:
-        target_whl = x86_whl
-        print(f"[u2] Already universal wheel: {target_whl.name}", flush=True)
+    if "universal2" in arm_whl.name or "py3-none-any" in arm_whl.name:
+        target_whl = arm_whl
+        print(f"[u2] Already universal2 wheel: {target_whl.name}", flush=True)
     else:
-        print(f"[u2] Fusing {x86_whl.name} + {arm_whl.name}", flush=True)
-        subprocess.run(
-            ["delocate-fuse", "-w", str(fused_dir), str(x86_whl), str(arm_whl)],
-            check=True,
-        )
-        fused_whls = sorted(fused_dir.glob("*.whl"))
-        if not fused_whls:
-            raise RuntimeError(f"delocate-fuse produced no wheel for {spec}")
-        target_whl = fused_whls[0]
+        x86_whl = _download_wheel(spec, x86_dir, _X86_64_PLATFORMS, py_ver)
+        if x86_whl.name == arm_whl.name:
+            target_whl = x86_whl
+            print(f"[u2] Already universal wheel: {target_whl.name}", flush=True)
+        else:
+            fuse_cmd = _delocate_fuse_bin()
+            print(f"[u2] Fusing {x86_whl.name} + {arm_whl.name} via {fuse_cmd}", flush=True)
+            subprocess.run(
+                [fuse_cmd, "-w", str(fused_dir), str(x86_whl), str(arm_whl)],
+                check=True,
+            )
+            fused_whls = sorted(fused_dir.glob("*.whl"))
+            if not fused_whls:
+                raise RuntimeError(f"delocate-fuse produced no wheel for {spec}")
+            target_whl = fused_whls[0]
 
     print(f"[u2] Installing {target_whl.name} ...", flush=True)
     subprocess.run(
@@ -209,7 +236,7 @@ def main() -> None:
 
     print(f"[u2] Distributions to fuse: {sorted(targets.keys())}", flush=True)
     if unmapped:
-        print(f"[u2] Warning: unmapped single-arch files ({len(unmapped)}):", flush=True)
+        print(f"[u2] Skipping unmapped/build-only single-arch files ({len(unmapped)}):", flush=True)
         for p, archs in unmapped[:15]:
             print(f"  - {p} {sorted(archs)}", flush=True)
 
@@ -219,9 +246,12 @@ def main() -> None:
         for name, version in sorted(targets.keys()):
             _fuse_distribution(name, version, py_ver, work_root)
 
+    file_map_after = _build_file_to_dist_map()
     single_after = _scan_single_arch_files(site_dirs)
     missing_arm64_so = [
-        (p, archs) for p, archs in single_after if p.name.lower().endswith(".so") and "arm64" not in archs
+        (p, archs)
+        for p, archs in single_after
+        if p in file_map_after and p.name.lower().endswith(".so") and "arm64" not in archs
     ]
     print(f"[u2] Single-arch Mach-O files after fusion: {len(single_after)}", flush=True)
     for p, archs in single_after[:30]:
